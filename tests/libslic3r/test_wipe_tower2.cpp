@@ -318,3 +318,74 @@ SCENARIO("WipeTower2 chamfer controls the non-first-layer brim", "[WipeTower2]")
         }
     }
 }
+
+SCENARIO("WipeTower2 solid foundation", "[WipeTower2]") {
+    struct Generated {
+        std::vector<std::vector<WipeTower::ToolChangeResult>> result;
+        std::map<float, Polylines>                            wall;
+        float                                                 brim_width;
+    };
+    auto generate = [](bool foundation, int layers, float expansion) {
+        FullPrintConfig config = make_full_config();
+        config.prime_tower_brim_width.value           = 3.0;
+        config.prime_tower_solid_foundation.value     = foundation;
+        config.prime_tower_foundation_layers.value    = layers;
+        config.prime_tower_foundation_expansion.value = expansion;
+        WipeTower2 wt = make_tower(config);
+        wt.plan_toolchange(0.2f, 0.2f, 0, 1, 10.f);
+        wt.plan_toolchange(0.4f, 0.2f, 1, 0, 10.f);
+        wt.plan_toolchange(0.6f, 0.2f, 0, 1, 10.f);
+        Generated g;
+        std::vector<std::vector<WipeTower::ToolChangeResult>> local_z_result;
+        wt.generate_new(g.result, local_z_result);
+        g.wall       = wt.get_outer_wall();
+        g.brim_width = wt.get_brim_width();
+        return g;
+    };
+
+    GIVEN("the foundation disabled") {
+        Generated g = generate(false, 1, 10.f);
+        THEN("no foundation is printed and the brim keeps its width") {
+            REQUIRE_FALSE(any_gcode_contains(g.result, "CP SOLID FOUNDATION"));
+            REQUIRE(g.brim_width < 4.f);
+        }
+    }
+    GIVEN("a one-layer foundation with 10 mm expansion") {
+        Generated plain = generate(false, 1, 10.f);
+        Generated g     = generate(true, 1, 10.f);
+        THEN("only the first layer carries the foundation") {
+            REQUIRE(g.result.size() == 3);
+            REQUIRE(layer_gcode_contains(g.result[0], "CP SOLID FOUNDATION"));
+            REQUIRE_FALSE(layer_gcode_contains(g.result[1], "CP SOLID FOUNDATION"));
+            REQUIRE_FALSE(layer_gcode_contains(g.result[2], "CP SOLID FOUNDATION"));
+        }
+        THEN("the reported first-layer footprint is the expansion") {
+            REQUIRE_THAT(g.brim_width, Catch::Matchers::WithinAbs(10.f, 1e-4));
+        }
+        THEN("the first layer reaches 10 mm past the wall on each side") {
+            REQUIRE(g.wall.count(0.2f) == 1);
+            const BoundingBox wall_only = get_extents(g.wall.at(0.2f).front());
+            const BoundingBox all       = get_extents(g.wall.at(0.2f));
+            // Outer edge of the foundation loop is 10 mm from the wall centreline; the polyline sits half a line inside it.
+            const double reach = unscale<double>(wall_only.min.x() - all.min.x());
+            REQUIRE(reach > 9.);
+            REQUIRE(reach < 10.);
+            REQUIRE(tower_depth_mm(g.wall.at(0.2f)) > tower_depth_mm(plain.wall.at(0.2f)) + 10.);
+        }
+    }
+    GIVEN("a two-layer foundation") {
+        Generated g = generate(true, 2, 10.f);
+        THEN("the first two layers carry the foundation and the third does not") {
+            REQUIRE(g.result.size() == 3);
+            REQUIRE(layer_gcode_contains(g.result[0], "CP SOLID FOUNDATION"));
+            REQUIRE(layer_gcode_contains(g.result[1], "CP SOLID FOUNDATION"));
+            REQUIRE_FALSE(layer_gcode_contains(g.result[2], "CP SOLID FOUNDATION"));
+        }
+    }
+    GIVEN("a brim wider than the expansion") {
+        Generated g = generate(true, 1, 2.f);
+        THEN("the foundation reaches out to the brim width instead") {
+            REQUIRE_THAT(g.brim_width, Catch::Matchers::WithinAbs(3.f, 1e-4));
+        }
+    }
+}

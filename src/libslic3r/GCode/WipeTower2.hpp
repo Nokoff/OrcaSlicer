@@ -287,6 +287,9 @@ private:
     float  m_wipe_tower_brim_width_real = 0.f; 	// Width of brim (mm) after generation
     bool   m_prime_tower_brim_chamfer          = true;   // Enable/disable brim chamfer
     float  m_prime_tower_brim_chamfer_max_width = 4.f;   // Max chamfer width (mm)
+    bool   m_solid_foundation       = false; // Print the bottom layers as a fully solid foundation
+    float  m_foundation_expansion   = 0.f;   // How far the solid foundation reaches past the outer wall (mm)
+    int    m_foundation_layers      = 1;     // Number of solid foundation layers
 	float  m_wipe_tower_rotation_angle = 0.f; // Wipe tower rotation angle in degrees (with respect to x axis)
     float  m_internal_rotation  = 0.f;
 	float  m_y_shift			= 0.f;  // y shift passed to writer
@@ -356,6 +359,14 @@ private:
     float           m_local_z_wipe_tower_purge_lines = 3.f;
 
     bool is_first_layer() const { return size_t(m_layer_info - m_plan.begin()) == m_first_layer_idx; }
+    // Index of the current layer counted from the first printed tower layer, or -1 before it.
+    int  layers_from_first() const { return m_first_layer_idx == size_t(-1) ? -1 : int(m_layer_info - m_plan.begin()) - int(m_first_layer_idx); }
+    bool is_foundation_layer() const { const int idx = layers_from_first(); return m_solid_foundation && idx >= 0 && idx < m_foundation_layers; }
+    // Width the first layer reaches past the outer wall: brim width, or the foundation expansion if wider.
+    float first_layer_outer_width() const { return m_solid_foundation ? std::max(m_wipe_tower_brim_width, m_foundation_expansion) : m_wipe_tower_brim_width; }
+    // Solid fill of the foundation ring around (and the rib arms inside) the outer wall; returns the outermost loop.
+    Polygon extrude_solid_foundation(WipeTowerWriter2& writer, const Polygon& outer_wall, const WipeTower::box_coordinates& wt_box,
+                                     float spacing, float feedrate, bool interior_filled);
 
 	// Calculates extrusion flow needed to produce required line width for given layer height
 	float extrusion_flow(float layer_height = -1.f) const	// negative layer_height - return current m_extrusion_flow

@@ -6846,13 +6846,13 @@ GLCanvas3D::WipeTowerInfo GLCanvas3D::get_wipe_tower_info(int plate_idx) const
             //wti.m_rotation = (M_PI/180.) * proj_cfg->opt_float("wipe_tower_rotation_angle");
 
             auto& preset = wxGetApp().preset_bundle->prints.get_edited_preset();
-            float wt_brim_width = preset.config.opt_float("prime_tower_brim_width");
+            float wt_brim_width = float(prime_tower_first_layer_brim_width(preset.config));
 
             const BoundingBoxf3& bb = vol->bounding_box();
             wti.m_bb = BoundingBoxf{to_2d(bb.min), to_2d(bb.max)};
             wti.m_bb.offset(wt_brim_width);
 
-            float brim_width = wxGetApp().preset_bundle->prints.get_edited_preset().config.opt_float("prime_tower_brim_width");
+            float brim_width = float(prime_tower_first_layer_brim_width(wxGetApp().preset_bundle->prints.get_edited_preset().config));
             wti.m_bb.offset((brim_width));
 
             // BBS: the wipe tower pos might be outside bed

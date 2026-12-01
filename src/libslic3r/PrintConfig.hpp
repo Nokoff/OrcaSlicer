@@ -610,6 +610,11 @@ class StaticPrintConfig;
 // Minimum object distance for arrangement, based on printer technology.
 double min_object_distance(const ConfigBase &cfg);
 
+// Width (mm) the prime tower's first layer extends beyond its outer wall: the brim width, or the
+// solid foundation expansion when that is enabled and wider. Use it wherever the tower footprint
+// is reserved before the tower is generated, so placement matches what gets printed.
+double prime_tower_first_layer_brim_width(const ConfigBase &cfg);
+
 // Slic3r dynamic configuration, used to override the configuration
 // per object, per modification volume or per printing material.
 // The dynamic configuration is also used to store user modifications of the print global parameters,
@@ -1527,6 +1532,9 @@ PRINT_CONFIG_CLASS_DERIVED_DEFINE(
     ((ConfigOptionFloat,              wipe_tower_rotation_angle))
     ((ConfigOptionFloat,              prime_tower_brim_width))
     ((ConfigOptionBool,               prime_tower_brim_chamfer))
+    ((ConfigOptionBool,               prime_tower_solid_foundation))
+    ((ConfigOptionFloat,              prime_tower_foundation_expansion))
+    ((ConfigOptionInt,                prime_tower_foundation_layers))
     ((ConfigOptionFloat,              prime_tower_brim_chamfer_max_width))
     ((ConfigOptionFloat,              wipe_tower_bridging))
     ((ConfigOptionPercent,            wipe_tower_extra_flow))

@@ -865,8 +865,11 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, co
     toggle_line("preheat_steps", have_ooze_prevention && (preheat_steps > 0));
 
     bool have_prime_tower = config->opt_bool("enable_prime_tower");
-    for (auto el : { "prime_tower_width", "prime_tower_brim_width"})
+    for (auto el : { "prime_tower_width", "prime_tower_brim_width", "prime_tower_solid_foundation"})
         toggle_line(el, have_prime_tower);
+    const bool have_solid_foundation = have_prime_tower && config->opt_bool("prime_tower_solid_foundation");
+    for (auto el : { "prime_tower_foundation_expansion", "prime_tower_foundation_layers"})
+        toggle_line(el, have_solid_foundation);
 
     for (auto el : {"wall_filament", "sparse_infill_filament", "solid_infill_filament", "wipe_tower_filament"})
         toggle_line(el, !bSEMM);

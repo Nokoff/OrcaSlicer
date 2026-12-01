@@ -1448,6 +1448,9 @@ WipeTower2::WipeTower2(const PrintConfig&                     config,
     , m_wipe_tower_brim_width(float(config.prime_tower_brim_width))
     , m_prime_tower_brim_chamfer(config.prime_tower_brim_chamfer)
     , m_prime_tower_brim_chamfer_max_width(float(config.prime_tower_brim_chamfer_max_width))
+    , m_solid_foundation(config.prime_tower_solid_foundation.value)
+    , m_foundation_expansion(float(config.prime_tower_foundation_expansion.value))
+    , m_foundation_layers(std::max(1, config.prime_tower_foundation_layers.value))
     , m_wipe_tower_cone_angle(float(config.wipe_tower_cone_angle))
     , m_extra_flow(float(config.wipe_tower_extra_flow / 100.))
     , m_extra_spacing_wipe(float(config.wipe_tower_extra_spacing / 100. * config.wipe_tower_extra_flow / 100.))
@@ -2845,6 +2848,8 @@ WipeTower::ToolChangeResult WipeTower2::finish_layer_new(bool extrude_perimeter,
     // Slow down on the 1st layer.
     bool first_layer = is_first_layer() || (m_num_tool_changes <= 1 && m_no_sparse_layers);
     float feedrate = first_layer ? m_first_layer_speed * 60.f : std::min(m_wipe_tower_max_purge_speed * 60.f, m_infill_speed * 60.f);
+    // On a solid foundation layer the infill left over from the purges is printed solid.
+    const bool foundation_layer = is_foundation_layer();
     float reserve_depth = m_layer_info->local_z_reserve_depth();
     float current_depth = std::max(0.f, m_layer_info->depth - m_layer_info->toolchanges_depth() - reserve_depth);
     float fill_depth = std::max(0.f, current_depth - m_perimeter_width);
@@ -2886,6 +2891,7 @@ WipeTower::ToolChangeResult WipeTower2::finish_layer_new(bool extrude_perimeter,
         std::any_of((m_layer_info + 1)->tool_changes.begin(), (m_layer_info + 1)->tool_changes.end(),
             [this](const WipeTowerInfo::ToolChange& tch) { return m_filpar[tch.new_tool].is_soluble || m_filpar[tch.old_tool].is_soluble; });
     solid_infill |= first_layer && m_adhesion;
+    solid_infill |= foundation_layer;
 
     for (size_t i = 0; i < fill_boxes.size(); ++i) {
         const WipeTower::box_coordinates& fill_box = fill_boxes[i];
@@ -2907,7 +2913,7 @@ WipeTower::ToolChangeResult WipeTower2::finish_layer_new(bool extrude_perimeter,
 
             if (solid_infill) {
                 float sparse_factor = 1.5f; // 1=solid, 2=every other line, etc.
-                if (first_layer) {          // the infill should touch perimeters
+                if (first_layer || foundation_layer) { // the infill should touch perimeters
                     left -= m_perimeter_width;
                     right += m_perimeter_width;
                     sparse_factor = 1.f;
@@ -2979,7 +2985,14 @@ WipeTower::ToolChangeResult WipeTower2::finish_layer_new(bool extrude_perimeter,
     // How many perimeters shall the brim have?
     int loops_num = (m_wipe_tower_brim_width + spacing / 2.f) / spacing;
     const float max_chamfer_width = 3.f;
-    if (!first_layer) {
+    if (foundation_layer) {
+        // The solid foundation replaces the brim on its layers, reaching out to the wider of the two.
+        const bool interior_filled = m_wall_type == (int) wtwCone && first_layer; // the cone fills itself on the first layer
+        outer_wall = extrude_solid_foundation(writer, outer_wall, wt_box, spacing, feedrate, interior_filled);
+        if (is_first_layer())
+            m_wipe_tower_brim_width_real = first_layer_outer_width();
+        loops_num = 0;
+    } else if (!first_layer) {
         // stop print chamfer if depth changes
         if (m_layer_info->depth != m_plan.front().depth) {
             loops_num = 0;
@@ -2988,6 +3001,9 @@ WipeTower::ToolChangeResult WipeTower2::finish_layer_new(bool extrude_perimeter,
             // limit max chamfer width to 3 mm
             int chamfer_loops_num = (int)(max_chamfer_width / spacing);
             int dist_to_1st = m_layer_info - m_plan.begin() - m_first_layer_idx;
+            // A solid foundation carries the full-width base up through its layers; taper from its top.
+            if (m_solid_foundation)
+                dist_to_1st -= m_foundation_layers - 1;
             loops_num = std::min(loops_num, chamfer_loops_num) - dist_to_1st;
         }
     }
@@ -3006,7 +3022,7 @@ WipeTower::ToolChangeResult WipeTower2::finish_layer_new(bool extrude_perimeter,
         }
     }
 
-    if (extrude_perimeter || loops_num > 0) {
+    if (extrude_perimeter || loops_num > 0 || foundation_layer) {
         writer.add_wipe_path(outer_wall, m_filpar[m_current_tool].wipe_dist);
     }
     else {
@@ -3029,6 +3045,89 @@ WipeTower::ToolChangeResult WipeTower2::finish_layer_new(bool extrude_perimeter,
 
     m_nozzle_change_result.gcode.clear();
     return construct_tcr_new(writer, false, m_current_tool, true, false, 0.f, false);
+}
+
+// Solid foundation of the prime tower: one perimeter around the outer edge of the foundation and a
+// 100 % monotonic fill of everything between that perimeter and the tower's outer wall, plus the
+// inside of the rib arms (which a rib wall otherwise only outlines). The inside of the tower box is
+// left alone: purges and the solid infill of finish_layer_new() already cover it. Paths sit on
+// extrusion spacing so neighbouring lines bond without overlapping the wall or each other.
+// Returns the outermost loop printed (or outer_wall when there is none) for the wipe to follow.
+Polygon WipeTower2::extrude_solid_foundation(WipeTowerWriter2& writer, const Polygon& outer_wall, const WipeTower::box_coordinates& wt_box,
+                                             float spacing, float feedrate, bool interior_filled)
+{
+    const float outer_width = first_layer_outer_width();
+    const float half        = float(scaled(spacing / 2.f));
+
+    // Material already laid down this layer: the outer wall stroke and the tower box (or the whole
+    // wall interior when it was filled already).
+    Polygons occupied = interior_filled ? offset(outer_wall, half) : diff(offset(outer_wall, half), offset(outer_wall, -half));
+    append(occupied, offset(generate_rectange_polygon(wt_box.ld, wt_box.ru), half));
+    occupied = union_(occupied);
+
+    // Outer perimeter of the foundation, its outer edge exactly outer_width beyond the wall centreline.
+    Polygons contour;
+    if (outer_width > spacing)
+        contour = offset(outer_wall, float(scaled(outer_width - spacing / 2.f)));
+
+    // Area to fill: inside the foundation perimeter's inner edge, outside anything already printed.
+    const Polygons   fill_limit = contour.empty() ? offset(outer_wall, -half) : offset(contour, -half);
+    const ExPolygons fill_area  = diff_ex(fill_limit, occupied);
+
+    Polylines fill_lines;
+    if (!fill_area.empty()) {
+        std::unique_ptr<Fill> filler(Fill::new_from_type(ipMonotonicLine));
+        // Cross alternate foundation layers so each one bonds across the lines of the one below.
+        filler->angle   = float(Geometry::deg2rad(layers_from_first() % 2 == 0 ? 45. : -45.));
+        filler->spacing = spacing;
+        FillParams params;
+        params.density = 1.f;
+        for (const ExPolygon& expoly : fill_area) {
+            Surface surface(stBottom, expoly);
+            filler->bounding_box = get_extents(expoly);
+            append(fill_lines, filler->fill_surface(&surface, params));
+        }
+    }
+
+    writer.append("; CP SOLID FOUNDATION START\n");
+    for (const Polygon& loop : contour)
+        writer.polygon(loop, feedrate);
+
+    // Emit fill lines nearest-first so travel between them stays short.
+    std::vector<bool> done(fill_lines.size(), false);
+    for (size_t n = 0; n < fill_lines.size(); ++n) {
+        const Vec2f pos       = writer.pos();
+        size_t      best      = size_t(-1);
+        bool        best_rev  = false;
+        float       best_dist = std::numeric_limits<float>::max();
+        for (size_t i = 0; i < fill_lines.size(); ++i) {
+            if (done[i] || fill_lines[i].points.size() < 2)
+                continue;
+            const float d_front = (unscaled<float>(fill_lines[i].points.front()) - pos).squaredNorm();
+            const float d_back  = (unscaled<float>(fill_lines[i].points.back()) - pos).squaredNorm();
+            if (d_front < best_dist) { best_dist = d_front; best = i; best_rev = false; }
+            if (d_back < best_dist)  { best_dist = d_back;  best = i; best_rev = true; }
+        }
+        if (best == size_t(-1))
+            break;
+        done[best] = true;
+        Polyline& pl = fill_lines[best];
+        if (best_rev)
+            pl.reverse();
+        writer.travel(unscaled<float>(pl.points.front()));
+        for (size_t j = 1; j < pl.points.size(); ++j)
+            writer.extrude(unscaled<float>(pl.points[j]), feedrate);
+    }
+    writer.append("; CP SOLID FOUNDATION END\n");
+
+    for (const Polygon& loop : contour)
+        m_outer_wall[m_z_pos].push_back(to_polyline(loop));
+
+    if (contour.empty())
+        return outer_wall;
+    // offset() of a single convex-ish wall yields one loop; take the largest if it ever splits.
+    return *std::max_element(contour.begin(), contour.end(),
+                             [](const Polygon& a, const Polygon& b) { return std::abs(a.area()) < std::abs(b.area()); });
 }
 
 // Static method to get the radius and x-scaling of the stabilizing cone base.
@@ -4526,10 +4625,12 @@ WipeTower::ToolChangeResult WipeTower2::finish_block(const WipeTowerBlock& block
             std::any_of((m_layer_info + 1)->tool_changes.begin(), (m_layer_info + 1)->tool_changes.end(),
                 [this](const WipeTowerInfo::ToolChange& tch) { return m_filpar[tch.new_tool].is_soluble || m_filpar[tch.old_tool].is_soluble; });
         solid_infill |= first_layer && m_adhesion;
+        const bool foundation_layer = is_foundation_layer();
+        solid_infill |= foundation_layer;
 
         if (solid_infill) {
             float sparse_factor = 1.5f; // 1=solid, 2=every other line, etc.
-            if (first_layer) {          // the infill should touch perimeters
+            if (first_layer || foundation_layer) { // the infill should touch perimeters
                 left -= m_perimeter_width;
                 right += m_perimeter_width;
                 sparse_factor = 1.f;

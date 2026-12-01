@@ -6345,6 +6345,35 @@ void PrintConfigDef::init_fff_params()
     def->min = 0.;
     def->set_default_value(new ConfigOptionFloat(3.));
 
+    def = this->add("prime_tower_solid_foundation", coBool);
+    def->label = L("Solid foundation");
+    def->tooltip = L("Print the bottom of the prime tower as a fully solid foundation, like the first layer of a model. "
+                     "The foundation fills the whole tower footprint (including the inside of rib arms) and extends "
+                     "outward by the foundation expansion, giving the tower far more build plate contact. "
+                     "Use this when the prime tower detaches during long multicolor prints.");
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+
+    def = this->add("prime_tower_foundation_expansion", coFloat);
+    def->label = L("Foundation expansion");
+    def->tooltip = L("How far the solid foundation extends beyond the outer wall of the prime tower. "
+                     "The expansion is printed as solid infill bounded by a perimeter, not as brim loops. "
+                     "If the brim width is larger, the brim width is used instead.");
+    def->sidetext = "mm";	// milimeters, don't need translation
+    def->mode = comAdvanced;
+    def->min = 0.;
+    def->max = 25.;
+    def->set_default_value(new ConfigOptionFloat(10.));
+
+    def = this->add("prime_tower_foundation_layers", coInt);
+    def->label = L("Foundation layers");
+    def->tooltip = L("Number of solid layers in the prime tower foundation. Only the first layer adds build plate "
+                     "contact; additional layers stiffen the foundation and spread the load from the tower.");
+    def->mode = comAdvanced;
+    def->min = 1;
+    def->max = 10;
+    def->set_default_value(new ConfigOptionInt(1));
+
     def = this->add("prime_tower_brim_chamfer", coBool);
     def->label = L("Brim chamfer");
     def->tooltip = L("Enable gradual layer-by-layer reduction of the brim around the prime tower. "
@@ -7971,6 +8000,17 @@ DynamicPrintConfig* DynamicPrintConfig::new_from_defaults_keys(const std::vector
     auto *out = new DynamicPrintConfig();
     out->apply_only(FullPrintConfig::defaults(), keys);
     return out;
+}
+
+double prime_tower_first_layer_brim_width(const ConfigBase &cfg)
+{
+    const ConfigOption *brim_opt = cfg.option("prime_tower_brim_width");
+    double              width    = brim_opt ? brim_opt->getFloat() : 0.;
+    const ConfigOption *foundation_opt = cfg.option("prime_tower_solid_foundation");
+    const ConfigOption *expansion_opt  = cfg.option("prime_tower_foundation_expansion");
+    if (foundation_opt && foundation_opt->getBool() && expansion_opt)
+        width = std::max(width, expansion_opt->getFloat());
+    return width;
 }
 
 double min_object_distance(const ConfigBase &cfg)

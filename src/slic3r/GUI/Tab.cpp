@@ -2985,6 +2985,9 @@ void TabPrint::build()
         optgroup->append_single_option_line("prime_tower_width", "multimaterial_settings_prime_tower#width");
         optgroup->append_single_option_line("prime_volume", "multimaterial_settings_prime_tower");
         optgroup->append_single_option_line("prime_tower_brim_width", "multimaterial_settings_prime_tower#brim-width");
+        optgroup->append_single_option_line("prime_tower_solid_foundation", "multimaterial_settings_prime_tower");
+        optgroup->append_single_option_line("prime_tower_foundation_expansion", "multimaterial_settings_prime_tower");
+        optgroup->append_single_option_line("prime_tower_foundation_layers", "multimaterial_settings_prime_tower");
         //optgroup->append_single_option_line("prime_tower_brim_chamfer", "multimaterial_settings_prime_tower#brim-chamfer");
         //optgroup->append_single_option_line("prime_tower_brim_chamfer_max_width", "multimaterial_settings_prime_tower#brim-chamfer-max-width");
 
