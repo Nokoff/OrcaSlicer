@@ -93,6 +93,35 @@ TEST_CASE("MCUT reports source faces separately from generated subtraction walls
     }
 }
 
+TEST_CASE("MCUT retains face IDs for coincident disconnected source components", "[MeshBoolean][MMUPaint]")
+{
+    const TriangleMesh component = make_cube(10., 10., 10.);
+    TriangleMesh target = component;
+    target.merge(component);
+    TriangleMesh cutter = make_cube(4., 4., 12.);
+    cutter.translate(Vec3f(3.f, 0.f, 0.f));
+
+    MeshBoolean::mcut::BooleanResult result;
+    REQUIRE(MeshBoolean::mcut::make_boolean(target, cutter, result, "A_NOT_B"));
+    REQUIRE_FALSE(result.mesh.empty());
+    CHECK(result.mesh.volume() < target.volume());
+    bool from_first = false;
+    bool from_second = false;
+    bool from_cutter = false;
+    for (size_t id : result.source_face_ids) {
+        if (id == MeshBoolean::mcut::no_source_face) {
+            from_cutter = true;
+        } else {
+            REQUIRE(id < target.its.indices.size());
+            from_first |= id < component.its.indices.size();
+            from_second |= id >= component.its.indices.size();
+        }
+    }
+    CHECK(from_first);
+    CHECK(from_second);
+    CHECK(from_cutter);
+}
+
 TEST_CASE("MCUT reports subtracting the complete target as a valid empty result", "[MeshBoolean]")
 {
     TriangleMesh target = make_cube(10., 10., 10.);

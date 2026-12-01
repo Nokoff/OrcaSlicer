@@ -131,7 +131,7 @@ struct SplitOutputFn {
 
 // Splits a mesh into multiple meshes when possible.
 template<class Its, class OutputIt>
-void its_split(const Its &m, OutputIt out_it)
+void its_split(const Its &m, OutputIt out_it, std::vector<std::vector<size_t>> *part_face_indices = nullptr)
 {
     using namespace meshsplit_detail;
 
@@ -176,6 +176,8 @@ void its_split(const Its &m, OutputIt out_it)
             mesh.indices.emplace_back(new_face);
         }
 
+        if (part_face_indices)
+            part_face_indices->push_back(facets);
         *out_it = std::move(mesh);
         ++out_it;
     }

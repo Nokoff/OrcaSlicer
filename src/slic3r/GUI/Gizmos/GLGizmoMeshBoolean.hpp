@@ -153,7 +153,6 @@ private:
         std::mutex mutex;
         bool done = false;
         bool success = false;
-        bool ambiguous_source_provenance = false;
         Preview snapshot;
         TriangleMesh mesh;
         std::vector<uint8_t> source_faces;

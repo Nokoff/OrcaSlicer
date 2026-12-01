@@ -406,7 +406,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: Snapmaker_Orca_Windows_${{ env.ver }}_portable
-          path: ${{ github.workspace }}/build/Snapmaker_Orca
+          path: ${{ github.workspace }}/build/Snapmaker_Orca_Windows_${{ env.ver }}_portable.zip
 
       - name: Upload artifacts Win installer
         if: inputs.os == 'windows-2022'

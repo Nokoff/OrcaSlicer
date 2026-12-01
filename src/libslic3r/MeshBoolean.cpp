@@ -1,5 +1,6 @@
 #include "Exception.hpp"
 #include "MeshBoolean.hpp"
+#include "MeshSplitImpl.hpp"
 #include "libslic3r/TriangleMesh.hpp"
 #include "libslic3r/TryCatchSignal.hpp"
 #include "libslic3r/format.hpp"
@@ -12,7 +13,6 @@
 #include <limits>
 #include <map>
 #include <numeric>
-#include <set>
 // Include igl first. It defines "L" macro which then clashes with our localization
 #include <igl/copyleft/cgal/mesh_boolean.h>
 #undef L
@@ -657,58 +657,18 @@ void merge_mcut_meshes(McutMesh& src, const McutMesh& cut) {
     src.source_face_ids.insert(src.source_face_ids.end(), cut_face_ids.begin(), cut_face_ids.end());
 }
 
-using BooleanFaceKey = std::array<float, 9>;
-
-BooleanFaceKey boolean_face_key(const indexed_triangle_set& its, size_t face_index)
+// The splitter preserves each part's face order in part_face_indices.
+bool map_boolean_face_provenance(const McutMesh& mesh, const std::vector<size_t>& part_face_indices,
+                                 std::vector<uint8_t>& part_classes, std::vector<size_t>& part_face_ids)
 {
-    std::array<std::array<float, 3>, 3> points;
-    const Vec3i32& face = its.indices[face_index];
-    for (size_t vertex = 0; vertex < 3; ++vertex) {
-        const Vec3f& point = its.vertices[face[vertex]];
-        points[vertex] = {point.x(), point.y(), point.z()};
-    }
-    std::sort(points.begin(), points.end());
-    BooleanFaceKey key{};
-    for (size_t vertex = 0; vertex < 3; ++vertex)
-        for (size_t axis = 0; axis < 3; ++axis)
-            key[vertex * 3 + axis] = points[vertex][axis];
-    return key;
-}
-
-bool map_boolean_face_provenance(const indexed_triangle_set& source_its, const std::vector<uint8_t>& source_classes,
-                                 const std::vector<size_t>& source_face_ids, const indexed_triangle_set& part_its,
-                                 std::vector<uint8_t>& part_classes, std::vector<size_t>& part_face_ids, bool& ambiguous)
-{
-    if (source_classes.size() != source_its.indices.size() || source_face_ids.size() != source_its.indices.size())
+    if (mesh.source_faces.size() != mesh.faceSizesArray.size() || mesh.source_face_ids.size() != mesh.faceSizesArray.size())
         return false;
 
-    struct Provenance { uint8_t source_class; size_t source_face_id; };
-    std::map<BooleanFaceKey, Provenance> provenance_by_face;
-    std::set<BooleanFaceKey> ambiguous_faces;
-    for (size_t face = 0; face < source_its.indices.size(); ++face) {
-        const BooleanFaceKey key = boolean_face_key(source_its, face);
-        const Provenance provenance{source_classes[face], source_face_ids[face]};
-        const auto [it, inserted] = provenance_by_face.emplace(key, provenance);
-        if (!inserted && (it->second.source_class != provenance.source_class ||
-                          it->second.source_face_id != provenance.source_face_id))
-            ambiguous_faces.insert(key);
-    }
-
-    part_classes.clear();
-    part_face_ids.clear();
-    part_classes.reserve(part_its.indices.size());
-    part_face_ids.reserve(part_its.indices.size());
-    for (size_t face = 0; face < part_its.indices.size(); ++face) {
-        const BooleanFaceKey key = boolean_face_key(part_its, face);
-        const auto it = provenance_by_face.find(key);
-        if (ambiguous_faces.find(key) != ambiguous_faces.end()) {
-            ambiguous = true;
-            return false;
-        }
-        if (it == provenance_by_face.end())
-            return false;
-        part_classes.push_back(it->second.source_class);
-        part_face_ids.push_back(it->second.source_face_id);
+    part_classes.reserve(part_face_indices.size());
+    part_face_ids.reserve(part_face_indices.size());
+    for (size_t face : part_face_indices) {
+        part_classes.push_back(mesh.source_faces[face]);
+        part_face_ids.push_back(mesh.source_face_ids[face]);
     }
     return true;
 }
@@ -977,18 +937,21 @@ bool do_boolean_single(McutMesh &srcMesh, const McutMesh &cutMesh, const std::st
     return true;
 }
 
-static bool do_boolean_impl(McutMesh& srcMesh, const McutMesh& cutMesh, const std::string& boolean_opts,
-                            bool& ambiguous_source_provenance)
+bool do_boolean(McutMesh& srcMesh, const McutMesh& cutMesh, const std::string& boolean_opts)
 {
     if (boolean_opts != "A_NOT_B" && boolean_opts != "B_NOT_A" && boolean_opts != "UNION" &&
         boolean_opts != "INTERSECTION")
         return false;
 
     TriangleMesh tri_src = mcut_to_triangle_mesh(srcMesh);
-    std::vector<indexed_triangle_set> src_parts = its_split(tri_src.its);
+    std::vector<indexed_triangle_set> src_parts;
+    std::vector<std::vector<size_t>> src_face_indices;
+    its_split(tri_src.its, std::back_inserter(src_parts), &src_face_indices);
 
     TriangleMesh tri_cut = mcut_to_triangle_mesh(cutMesh);
-    std::vector<indexed_triangle_set> cut_parts = its_split(tri_cut.its);
+    std::vector<indexed_triangle_set> cut_parts;
+    std::vector<std::vector<size_t>> cut_face_indices;
+    its_split(tri_cut.its, std::back_inserter(cut_parts), &cut_face_indices);
 
     if (src_parts.empty() && boolean_opts == "UNION") {
         srcMesh = cutMesh;
@@ -1013,12 +976,10 @@ static bool do_boolean_impl(McutMesh& srcMesh, const McutMesh& cutMesh, const st
     std::vector<std::vector<uint8_t>> src_part_classes(src_parts.size()), cut_part_classes(cut_parts.size());
     std::vector<std::vector<size_t>> src_part_face_ids(src_parts.size()), cut_part_face_ids(cut_parts.size());
     for (size_t i = 0; i < src_parts.size(); ++i)
-        if (!map_boolean_face_provenance(tri_src.its, srcMesh.source_faces, srcMesh.source_face_ids, src_parts[i],
-                                         src_part_classes[i], src_part_face_ids[i], ambiguous_source_provenance))
+        if (!map_boolean_face_provenance(srcMesh, src_face_indices[i], src_part_classes[i], src_part_face_ids[i]))
             return false;
     for (size_t i = 0; i < cut_parts.size(); ++i)
-        if (!map_boolean_face_provenance(tri_cut.its, cutMesh.source_faces, cutMesh.source_face_ids, cut_parts[i],
-                                         cut_part_classes[i], cut_part_face_ids[i], ambiguous_source_provenance))
+        if (!map_boolean_face_provenance(cutMesh, cut_face_indices[i], cut_part_classes[i], cut_part_face_ids[i]))
             return false;
 
     if (boolean_opts == "UNION" || boolean_opts == "A_NOT_B") {
@@ -1069,12 +1030,6 @@ static bool do_boolean_impl(McutMesh& srcMesh, const McutMesh& cutMesh, const st
     srcMesh.source_faces = std::move(all_source_faces);
     srcMesh.source_face_ids = std::move(all_source_face_ids);
     return true;
-}
-
-bool do_boolean(McutMesh& srcMesh, const McutMesh& cutMesh, const std::string& boolean_opts)
-{
-    bool ambiguous_source_provenance = false;
-    return do_boolean_impl(srcMesh, cutMesh, boolean_opts, ambiguous_source_provenance);
 }
 
 static bool subtracts_entire_source(const TriangleMesh& source, const TriangleMesh& cutter)
@@ -1142,9 +1097,8 @@ bool make_boolean(const TriangleMesh& src_mesh, const TriangleMesh& cut_mesh, Bo
     srcMesh.source_face_ids.resize(srcMesh.faceSizesArray.size());
     std::iota(srcMesh.source_face_ids.begin(), srcMesh.source_face_ids.end(), size_t(0));
     cutMesh.source_face_ids.assign(cutMesh.faceSizesArray.size(), no_source_face);
-    bool ambiguous_source_provenance = false;
-    if (!do_boolean_impl(srcMesh, cutMesh, boolean_opts, ambiguous_source_provenance)) {
-        result.failure = ambiguous_source_provenance ? BooleanFailure::AmbiguousSourceFaceProvenance : BooleanFailure::OperationFailed;
+    if (!do_boolean(srcMesh, cutMesh, boolean_opts)) {
+        result.failure = BooleanFailure::OperationFailed;
         return false;
     }
     result.mesh = mcut_to_triangle_mesh(srcMesh);

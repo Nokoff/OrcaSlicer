@@ -84,24 +84,6 @@ WebViewPanel::WebViewPanel(wxWindow *parent)
     wxBoxSizer* panel_sizer = new wxBoxSizer(wxVERTICAL);
     panel->SetSizer(panel_sizer);
 #endif //BBL_RELEASE_TO_PUBLIC
-    // Keep the local library accessible alongside the gateway-owned home page.
-    auto* library_navigation = new wxBoxSizer(wxHORIZONTAL);
-    auto* home_button = new wxButton(this, wxID_ANY, _L("Home"));
-    auto* files_button = new wxButton(this, wxID_ANY, _L("My Files"));
-    library_navigation->Add(home_button, 0, wxALL, 5);
-    library_navigation->Add(files_button, 0, wxALL, 5);
-    topsizer->Add(library_navigation, 0, wxEXPAND);
-    home_button->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
-        wxString url = make_home_url();
-        load_url(url);
-    });
-    files_button->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
-        wxString url = wxString::FromUTF8(LOCALHOST_URL + std::to_string(wxGetApp().get_page_http_port()) +
-                                              "/web/myfiles/index.html");
-        url += "?lang=" + wxGetApp().current_language_code_safe();
-        load_url(url);
-    });
-
     // Create the info panel
     m_info = new wxInfoBar(this);
     topsizer->Add(m_info, wxSizerFlags().Expand());
@@ -119,6 +101,14 @@ WebViewPanel::WebViewPanel(wxWindow *parent)
     SetSizer(topsizer);
 
     topsizer->Add(m_browser, wxSizerFlags().Expand().Proportion(1));
+
+    // Keep library navigation below the gateway-owned Recent Files view.
+    m_button_my_files = new wxButton(this, wxID_ANY, _L("My Files"));
+    topsizer->Add(m_button_my_files, 0, wxALL, 5);
+    m_button_my_files->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+        wxString url = m_browser->GetCurrentURL().StartsWith(make_my_files_url()) ? make_home_url() : make_my_files_url();
+        load_url(url);
+    });
 
     // Log backend information
     /* m_browser->GetUserAgent() may lead crash
@@ -496,6 +486,12 @@ wxString WebViewPanel::make_home_url() const
     return wxGetApp().gateway_web_url("home_page");
 }
 
+wxString WebViewPanel::make_my_files_url() const
+{
+    return wxString::FromUTF8(LOCALHOST_URL + std::to_string(wxGetApp().get_page_http_port()) + "/web/myfiles/index.html") +
+           "?lang=" + wxGetApp().current_language_code_safe();
+}
+
 void WebViewPanel::SendDesignStaffpick(bool on)
 {
     // if (on) {
@@ -595,7 +591,6 @@ int WebViewPanel::get_model_mall_detail_url(std::string *url, std::string id)
 void WebViewPanel::update_mode()
 {
 #if !BBL_RELEASE_TO_PUBLIC
-    // Public builds have no developer toolbar; their first row is Home/My Files.
     // Address the toolbar explicitly so mode changes never hide library navigation.
     GetSizer()->Show(bSizer_toolbar, wxGetApp().app_config->get("internal_developer_mode") == "true");
 #endif
@@ -652,6 +647,8 @@ void WebViewPanel::OnNavigationRequest(wxWebViewEvent& evt)
     */
 void WebViewPanel::OnNavigationComplete(wxWebViewEvent& evt)
 {
+    if (evt.GetURL() == m_browser->GetCurrentURL())
+        m_button_my_files->SetLabel(evt.GetURL().StartsWith(make_my_files_url()) ? _L("Recent files") : _L("My Files"));
     Layout();
     BOOST_LOG_TRIVIAL(trace) << __FUNCTION__ << ": " << evt.GetTarget().ToUTF8().data();
     if (wxGetApp().get_mode() == comDevelop)

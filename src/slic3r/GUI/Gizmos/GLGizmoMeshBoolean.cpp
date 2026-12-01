@@ -25,7 +25,6 @@ namespace Slic3r {
 namespace GUI {
 
 static const std::string warning_text = _u8L("Unable to perform boolean operation on selected parts");
-static const std::string ambiguous_provenance_text = _u8L("Boolean paint transfer is ambiguous because source faces overlap. Repair or separate coincident faces and try again.");
 static const std::string preview_busy_text = _u8L("A cancelled Boolean preview is still finishing. Try again in a moment.");
 static std::atomic<bool> boolean_preview_worker_active{ false };
 
@@ -327,8 +326,6 @@ void GLGizmoMeshBoolean::on_render_input_window(float x, float y, float bottom_l
     GizmoImguiBegin("MeshBoolean", ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoTitleBar);
     m_imgui->text(_L("Applying this edit changes every linked instance of the source part."));
 
-    const int max_tab_length = 2 * ImGui::GetStyle().FramePadding.x + std::max(ImGui::CalcTextSize(_u8L("Union").c_str()).x,
-        std::max(ImGui::CalcTextSize(_u8L("Difference").c_str()).x, ImGui::CalcTextSize(_u8L("Intersection").c_str()).x));
     const int max_cap_length = ImGui::GetStyle().WindowPadding.x + ImGui::GetStyle().ItemSpacing.x +
                                std::max({ImGui::CalcTextSize(_u8L("Source Volume").c_str()).x,
                                          ImGui::CalcTextSize(_u8L("Tool Volume").c_str()).x,
@@ -392,25 +389,7 @@ void GLGizmoMeshBoolean::on_render_input_window(float x, float y, float bottom_l
         return res;
     };
 
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 0);
-    if (selectable(_u8L("Union"), m_operation_mode == MeshBooleanOperation::Union, ImVec2(max_tab_length, 0.0f))) {
-        if (m_operation_mode != MeshBooleanOperation::Union)
-            clear_preview();
-        m_operation_mode = MeshBooleanOperation::Union;
-    }
-    ImGui::SameLine(0, 0);
-    if (selectable(_u8L("Difference"), m_operation_mode == MeshBooleanOperation::Difference, ImVec2(max_tab_length, 0.0f))) {
-        if (m_operation_mode != MeshBooleanOperation::Difference)
-            clear_preview();
-        m_operation_mode = MeshBooleanOperation::Difference;
-    }
-    ImGui::SameLine(0, 0);
-    if (selectable(_u8L("Intersection"), m_operation_mode == MeshBooleanOperation::Intersection, ImVec2(max_tab_length, 0.0f))) {
-        if (m_operation_mode != MeshBooleanOperation::Intersection)
-            clear_preview();
-        m_operation_mode = MeshBooleanOperation::Intersection;
-    }
-    ImGui::PopStyleVar();
+    m_imgui->text(_L("Difference"));
 
     ImGui::AlignTextToFramePadding();
     std::string cap_str1 = m_operation_mode != MeshBooleanOperation::Difference ? _u8L("Part 1") : _u8L("Subtract from");
@@ -727,10 +706,8 @@ bool GLGizmoMeshBoolean::create_preview(const std::string& operation, bool delet
             } reset_active;
             Slic3r::MeshBoolean::mcut::BooleanResult result;
             bool success = false;
-            bool ambiguous_source_provenance = false;
             try {
                 success = Slic3r::MeshBoolean::mcut::make_boolean(source_mesh, tool_mesh, result, operation);
-                ambiguous_source_provenance = result.failure == Slic3r::MeshBoolean::mcut::BooleanFailure::AmbiguousSourceFaceProvenance;
                 success = success && result.source_faces.size() == result.mesh.its.indices.size() &&
                           result.source_face_ids.size() == result.mesh.its.indices.size();
                 if (success && !result.mesh.empty() && !work->cancelled.load(std::memory_order_acquire)) {
@@ -799,7 +776,6 @@ bool GLGizmoMeshBoolean::create_preview(const std::string& operation, bool delet
                 work->source_faces = std::move(result.source_faces);
                 work->success = true;
             }
-            work->ambiguous_source_provenance = ambiguous_source_provenance;
             work->done = true;
         }).detach();
     } catch (...) {
@@ -832,8 +808,7 @@ void GLGizmoMeshBoolean::poll_preview_work()
     if (work->cancelled.load(std::memory_order_acquire))
         return;
     if (!work->success || work->source_faces.size() != work->mesh.its.indices.size()) {
-        wxGetApp().notification_manager()->push_plater_warning_notification(
-            work->ambiguous_source_provenance ? ambiguous_provenance_text : warning_text);
+        wxGetApp().notification_manager()->push_plater_warning_notification(warning_text);
         m_parent.set_as_dirty();
         m_parent.request_extra_frame();
         return;
@@ -1328,6 +1303,8 @@ void GLGizmoMeshBoolean::on_load(cereal::BinaryInputArchive &ar)
 {
     clear_preview();
     ar(m_enable, m_operation_mode, m_selecting_state, m_diff_delete_input, m_inter_delete_input, m_src, m_tool);
+    if (m_operation_mode == MeshBooleanOperation::Union || m_operation_mode == MeshBooleanOperation::Intersection)
+        m_operation_mode = MeshBooleanOperation::Difference;
     ModelObject *curr_model_object = m_c->selection_info() ? m_c->selection_info()->model_object() : nullptr;
     m_src.mv = curr_model_object == nullptr || m_src.volume_idx < 0 || size_t(m_src.volume_idx) >= curr_model_object->volumes.size() ?
         nullptr : curr_model_object->volumes[m_src.volume_idx];

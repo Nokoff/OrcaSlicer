@@ -95,7 +95,7 @@ bool empty(const CGALMesh &mesh);
 namespace mcut {
 inline constexpr size_t no_source_face = std::numeric_limits<size_t>::max();
 
-enum class BooleanFailure : uint8_t { None, OperationFailed, AmbiguousSourceFaceProvenance };
+enum class BooleanFailure : uint8_t { None, OperationFailed };
 
 struct BooleanResult
 {
