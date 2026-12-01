@@ -2974,7 +2974,9 @@ WipeTower::ToolChangeResult WipeTower2::finish_layer_new(bool extrude_perimeter,
         outer_wall = generate_support_cone_wall(writer, wt_box, feedrate, infill_cone, spacing, skip_points);
     }
     else {
-        outer_wall = generate_support_wall_new(writer, wt_box, feedrate, first_layer, m_use_rib_wall, extrude_perimeter, m_use_gap_wall);
+        // A foundation layer is filled solid right up to the wall, so the wall needs no entry gaps there.
+        outer_wall = generate_support_wall_new(writer, wt_box, feedrate, first_layer, m_use_rib_wall, extrude_perimeter,
+                                               m_use_gap_wall && !foundation_layer);
     }
     if (extrude_perimeter) {
         Polyline shift_polyline = to_polyline(outer_wall);
@@ -3050,7 +3052,8 @@ WipeTower::ToolChangeResult WipeTower2::finish_layer_new(bool extrude_perimeter,
 // Solid foundation of the prime tower: one perimeter around the outer edge of the foundation and a
 // 100 % monotonic fill of everything between that perimeter and the tower's outer wall, plus the
 // inside of the rib arms (which a rib wall otherwise only outlines). The inside of the tower box is
-// left alone: purges and the solid infill of finish_layer_new() already cover it. Paths sit on
+// left alone: purges and the solid infill of finish_layer_new() already cover it, with their
+// outermost lines centred one line width in from the box edge. Paths sit on
 // extrusion spacing so neighbouring lines bond without overlapping the wall or each other.
 // Returns the outermost loop printed (or outer_wall when there is none) for the wipe to follow.
 Polygon WipeTower2::extrude_solid_foundation(WipeTowerWriter2& writer, const Polygon& outer_wall, const WipeTower::box_coordinates& wt_box,
@@ -3059,10 +3062,11 @@ Polygon WipeTower2::extrude_solid_foundation(WipeTowerWriter2& writer, const Pol
     const float outer_width = first_layer_outer_width();
     const float half        = float(scaled(spacing / 2.f));
 
-    // Material already laid down this layer: the outer wall stroke and the tower box (or the whole
-    // wall interior when it was filled already).
+    // Material already laid down this layer: the outer wall stroke and the purges / infill inside the
+    // tower box, whose outer edge is half a line in from the box edge (or the whole wall interior when
+    // it was filled already). Filling right up to the purges leaves no gap around them.
     Polygons occupied = interior_filled ? offset(outer_wall, half) : diff(offset(outer_wall, half), offset(outer_wall, -half));
-    append(occupied, offset(generate_rectange_polygon(wt_box.ld, wt_box.ru), half));
+    append(occupied, offset(generate_rectange_polygon(wt_box.ld, wt_box.ru), -half));
     occupied = union_(occupied);
 
     // Outer perimeter of the foundation, its outer edge exactly outer_width beyond the wall centreline.
