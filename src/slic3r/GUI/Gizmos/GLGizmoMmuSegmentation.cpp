@@ -325,14 +325,56 @@ void GLGizmoMmuSegmentation::render_painter_gizmo()
 
     m_c->object_clipper()->render_cut();
     m_c->instances_hider()->render_cut();
-    render_cursor();
+    if (m_current_tool != PolygonTool)
+        render_cursor();
     render_collab_cursors();
 
     glsafe(::glDisable(GL_BLEND));
 }
 
+bool GLGizmoMmuSegmentation::gizmo_event(SLAGizmoEventType action, const Vec2d& mouse_position,
+                                         bool shift_down, bool alt_down, bool control_down)
+{
+    if (m_current_tool != PolygonTool)
+        return GLGizmoPainterBase::gizmo_event(action, mouse_position, shift_down, alt_down, control_down);
+    if (action != SLAGizmoEventType::Escape || m_polygon_points.empty())
+        return false;
+    m_polygon_points.clear();
+    m_parent.set_as_dirty();
+    return true;
+}
+
+bool GLGizmoMmuSegmentation::on_mouse(const wxMouseEvent& event)
+{
+    if (m_current_tool != PolygonTool)
+        return GLGizmoPainterBase::on_mouse(event);
+
+    if (event.RightDown() && !m_polygon_points.empty()) {
+        m_polygon_points.clear();
+        m_parent.set_as_dirty();
+        return true;
+    }
+    if (event.Moving() && !m_polygon_points.empty())
+        m_parent.set_as_dirty();
+    if (event.ControlDown() || event.CmdDown())
+        return false;
+    if (event.LeftDown() || event.LeftDClick()) {
+        const Vec2d point(event.GetX(), event.GetY());
+        if (m_polygon_points.empty() || (point - m_polygon_points.back()).squaredNorm() > 16.)
+            m_polygon_points.push_back(point);
+        if (event.LeftDClick() && m_polygon_points.size() >= 3) {
+            paint_polygon(m_polygon_points);
+            m_polygon_points.clear();
+        }
+        m_parent.set_as_dirty();
+        return true;
+    }
+    return event.LeftUp() || (event.Dragging() && event.LeftIsDown());
+}
+
 void GLGizmoMmuSegmentation::data_changed(bool is_serializing)
 {
+    m_polygon_points.clear();
     GLGizmoPainterBase::data_changed(is_serializing);
     if (m_state != On || wxGetApp().preset_bundle->printers.get_edited_preset().printer_technology() != ptFFF || wxGetApp().extruders_edited_cnt() <= 1)
         return;
@@ -919,8 +961,30 @@ void GLGizmoMmuSegmentation::on_render_input_window(float x, float y, float bott
 
     ImGui::Dummy(ImVec2(0.0f, ImGui::GetFontSize() * 0.1));
 
+    if (m_imgui->button(_L("Polygon")) && m_current_tool != PolygonTool) {
+        FinishPaintingInteraction();
+        m_current_tool = PolygonTool;
+    }
     if (m_current_tool != old_tool)
         this->tool_changed(old_tool, m_current_tool);
+
+    if (m_current_tool == PolygonTool) {
+        m_imgui->text(_L("Click corners. Double-click to paint. Esc or right-click to cancel."));
+        if (!m_polygon_points.empty()) {
+            ImDrawList* draw = ImGui::GetForegroundDrawList();
+            const auto to_imgui = [](const Vec2d& p) { return ImVec2(float(p.x()), float(p.y())); };
+            const ImU32 color = IM_COL32(255, 255, 255, 255);
+            for (size_t i = 0; i < m_polygon_points.size(); ++i) {
+                draw->AddCircleFilled(to_imgui(m_polygon_points[i]), 3.f, color);
+                if (i > 0)
+                    draw->AddLine(to_imgui(m_polygon_points[i - 1]), to_imgui(m_polygon_points[i]), color, 2.f);
+            }
+            const auto mouse = to_imgui(m_parent.get_local_mouse_position());
+            draw->AddLine(to_imgui(m_polygon_points.back()), mouse, color, 2.f);
+            if (m_polygon_points.size() >= 2)
+                draw->AddLine(mouse, to_imgui(m_polygon_points.front()), color, 1.f);
+        }
+    }
 
     if (m_current_tool == ImGui::CircleButtonIcon || m_current_tool == ImGui::SphereButtonIcon) {
         if (m_current_tool == ImGui::CircleButtonIcon)
@@ -1580,6 +1644,7 @@ void GLGizmoMmuSegmentation::update_from_model_object(bool first_update)
 
 void GLGizmoMmuSegmentation::tool_changed(wchar_t old_tool, wchar_t new_tool)
 {
+    m_polygon_points.clear();
     const bool pointerPreviewEnabled = new_tool == ImGui::TriangleButtonIcon;
     for (const std::unique_ptr<TriangleSelectorGUI>& triangleSelector : m_triangle_selectors)
         triangleSelector->SetPointerPreviewEnabled(pointerPreviewEnabled);
@@ -1632,6 +1697,7 @@ ColorRGBA GLGizmoMmuSegmentation::get_cursor_hover_color() const
 
 void GLGizmoMmuSegmentation::on_set_state()
 {
+    m_polygon_points.clear();
     GLGizmoPainterBase::on_set_state();
 
     if (get_state() == Off) {

@@ -84,6 +84,7 @@ public:
     // BBS
     bool on_number_key_down(int number);
     bool on_key_down_select_tool_type(int keyCode);
+    bool gizmo_event(SLAGizmoEventType action, const Vec2d& mouse_position, bool shift_down, bool alt_down, bool control_down) override;
 
     // Collaborative painting: color strokes are synchronized in a session.
     bool is_collab_paint_gizmo() const override { return true; }
@@ -101,6 +102,9 @@ protected:
     // BBS
     ColorRGBA get_cursor_hover_color() const override;
     void on_set_state() override;
+    bool on_mouse(const wxMouseEvent& event) override;
+    std::vector<Vec2d> m_polygon_points;
+    static constexpr wchar_t PolygonTool = 0;
 
     EnforcerBlockerType get_left_button_state_type() const override
     {

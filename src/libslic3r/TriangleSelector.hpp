@@ -373,6 +373,11 @@ public:
     virtual ~TriangleSelector() = default;
 
     // Returns the facet_idx of the unsplit triangle containing the "hit". Returns -1 if the triangle isn't found.
+    bool paint_visible_facets(EnforcerBlockerType state, const std::vector<EnforcerBlockerType>& filter,
+                              const Transform3d& transform,
+                              const std::function<bool(const std::array<Vec3f, 3>&)>& crosses_boundary,
+                              const std::function<bool(const Vec3f&, int)>& contains);
+
     [[nodiscard]] int select_unsplit_triangle(const Vec3f &hit, int facet_idx) const;
     [[nodiscard]] int select_unsplit_triangle(const Vec3f &hit, int facet_idx, const Vec3i32 &neighbors) const;
     // Orca: is the unsplit triangle under the hit point already selected by the current seed or bucket fill?

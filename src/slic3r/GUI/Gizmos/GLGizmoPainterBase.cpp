@@ -140,6 +140,105 @@ void GLGizmoPainterBase::render_triangles(const Selection& selection) const
     }
 }
 
+void GLGizmoPainterBase::paint_polygon(const std::vector<Vec2d>& points)
+{
+    if (points.size() < 3)
+        return;
+
+    const ModelObject* object = m_c->selection_info()->model_object();
+    const int instance_idx = m_parent.get_selection().get_instance_idx();
+    if (!object || instance_idx < 0 || size_t(instance_idx) >= object->instances.size())
+        return;
+
+    const ModelInstance* instance = object->instances[instance_idx];
+    const bool assembly = m_parent.get_canvas_type() == GLCanvas3D::CanvasAssembleView;
+    std::vector<Transform3d> transforms;
+    for (const ModelVolume* volume : object->volumes) {
+        if (!volume->is_model_part())
+            continue;
+        if (assembly) {
+            Transform3d transform = instance->get_assemble_transformation().get_matrix() * volume->get_matrix();
+            transform.translate((volume->get_transformation().get_offset() + instance->get_offset_to_assembly()) *
+                                (GLVolume::explosion_ratio - 1.0));
+            transforms.push_back(transform);
+        } else {
+            transforms.push_back(instance->get_transformation().get_matrix() * volume->get_matrix());
+        }
+    }
+    if (transforms.size() != m_triangle_selectors.size() || transforms.size() != m_c->raycaster()->raycasters().size())
+        return;
+
+    const Camera& camera = wxGetApp().plater()->get_camera();
+    const auto& viewport = camera.get_viewport();
+    bool changed = false;
+    wxBusyCursor busy;
+    for (size_t mesh = 0; mesh < transforms.size(); ++mesh) {
+        const Eigen::Matrix4d projection =
+            (camera.get_projection_matrix() * camera.get_view_matrix() * transforms[mesh]).matrix();
+        const auto project = [&](const Vec3f& point, Vec2d& pixel) {
+            const Eigen::Vector4d clip = projection * point.cast<double>().homogeneous();
+            if (clip.w() <= 0. || std::abs(clip.z()) > clip.w())
+                return false;
+            pixel = Vec2d(viewport[0] + (1. + clip.x() / clip.w()) * viewport[2] * .5,
+                          (1. - clip.y() / clip.w()) * viewport[3] * .5 - viewport[1]);
+            return true;
+        };
+        const auto crosses_boundary = [&](const std::array<Vec3f, 3>& corners) {
+            std::array<Vec2d, 3> projected;
+            for (size_t i = 0; i < corners.size(); ++i)
+                if (!project(corners[i], projected[i]))
+                    return false;
+            const Vec2d lower = projected[0].cwiseMin(projected[1]).cwiseMin(projected[2]);
+            const Vec2d upper = projected[0].cwiseMax(projected[1]).cwiseMax(projected[2]);
+            if ((upper - lower).maxCoeff() <= 3.)
+                return false;
+            for (size_t i = 0, j = points.size() - 1; i < points.size(); j = i++) {
+                const Vec2d& a = points[j];
+                const Vec2d& b = points[i];
+                if ((a.cwiseMax(b).array() < lower.array()).any() || (a.cwiseMin(b).array() > upper.array()).any())
+                    continue;
+                const Vec2d direction = b - a;
+                const auto side = [&](const Vec2d& point) {
+                    return direction.x() * (point.y() - a.y()) - direction.y() * (point.x() - a.x());
+                };
+                const double x = side(projected[0]), y = side(projected[1]), z = side(projected[2]);
+                if (std::min({x, y, z}) < 0. && std::max({x, y, z}) > 0.)
+                    return true;
+            }
+            return false;
+        };
+        const auto contains = [&](const Vec3f& center, int source_triangle) {
+            Vec2d pixel;
+            if (!project(center, pixel))
+                return false;
+            bool inside = false;
+            for (size_t i = 0, j = points.size() - 1; i < points.size(); j = i++) {
+                const Vec2d& a = points[j];
+                const Vec2d& b = points[i];
+                if ((a.y() > pixel.y()) != (b.y() > pixel.y()) &&
+                    pixel.x() < a.x() + (b.x() - a.x()) * (pixel.y() - a.y()) / (b.y() - a.y()))
+                    inside = !inside;
+            }
+            if (!inside)
+                return false;
+            m_rr.mouse_position = Vec2d::Constant(-1.);
+            update_raycast_cache(pixel, camera, transforms);
+            return m_rr.mesh_id == int(mesh) && m_rr.facet == size_t(source_triangle);
+        };
+        auto& selector = *m_triangle_selectors[mesh];
+        if (selector.paint_visible_facets(get_left_button_state_type(), get_replace_filter_states(int(mesh)),
+                                          transforms[mesh], crosses_boundary, contains)) {
+            selector.request_update_render_data(true);
+            changed = true;
+        }
+    }
+    m_rr.mouse_position = Vec2d::Constant(-1.);
+    if (changed) {
+        Plater::TakeSnapshot snapshot(wxGetApp().plater(), _u8L("Paint polygon"), UndoRedo::SnapshotType::GizmoAction);
+        update_model_object();
+    }
+}
+
 void GLGizmoPainterBase::render_cursor()
 {
     // First check that the mouse pointer is on an object.

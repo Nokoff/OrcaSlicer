@@ -289,6 +289,7 @@ protected:
     void render_collab_overlay();
     virtual void render_triangles(const Selection& selection) const;
     void render_cursor();
+    void paint_polygon(const std::vector<Vec2d>& points);
     void render_cursor_circle();
     void render_cursor_sphere(const Transform3d& trafo) const;
     // BBS

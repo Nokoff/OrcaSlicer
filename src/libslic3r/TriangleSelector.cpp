@@ -976,6 +976,63 @@ private:
 };
 } // namespace
 
+bool TriangleSelector::paint_visible_facets(EnforcerBlockerType state, const std::vector<EnforcerBlockerType>& filter,
+                                            const Transform3d& transform,
+                                            const std::function<bool(const std::array<Vec3f, 3>&)>& crosses_boundary,
+                                            const std::function<bool(const Vec3f&, int)>& contains)
+{
+    struct SavedCursor
+    {
+        TriangleSelector& selector;
+        std::unique_ptr<Cursor> cursor;
+        float edge_limit_sqr;
+        ~SavedCursor()
+        {
+            selector.m_cursor = std::move(cursor);
+            selector.m_edge_limit_sqr = edge_limit_sqr;
+        }
+    } saved{*this, std::move(m_cursor), m_edge_limit_sqr};
+    m_cursor = std::make_unique<Sphere>(Vec3f::Zero(), Vec3f::Zero(), 1.f, transform, ClippingPlane());
+    set_edge_limit(.1f * m_cursor->radius);
+
+    const auto paint = [&](const auto& self, int index, const Vec3i32& neighbors, int depth) -> bool {
+        const bool was_split = m_triangles[index].is_split();
+        if (!was_split) {
+            Triangle& triangle = m_triangles[index];
+            const auto old_state = triangle.get_state();
+            if (old_state == state || (!filter.empty() && std::find(filter.begin(), filter.end(), old_state) == filter.end()))
+                return false;
+
+            const auto& vertices = triangle.verts_idxs;
+            const std::array<Vec3f, 3> corners{m_vertices[vertices[0]].v, m_vertices[vertices[1]].v, m_vertices[vertices[2]].v};
+            if (depth < 14 && crosses_boundary(corners))
+                split_triangle(index, neighbors);
+            if (!m_triangles[index].is_split()) {
+                const Vec3f center = (corners[0] + corners[1] + corners[2]) / 3.f;
+                if (!contains(center, m_triangles[index].source_triangle))
+                    return false;
+                m_triangles[index].set_state(state);
+                return true;
+            }
+        }
+
+        bool changed = false;
+        const int count = m_triangles[index].number_of_split_sides() + 1;
+        for (int i = 0; i < count; ++i) {
+            const Triangle& triangle = m_triangles[index];
+            changed |= self(self, triangle.children[i], child_neighbors(triangle, neighbors, i), depth + 1);
+        }
+        if (!changed && !was_split)
+            undivide_triangle(index);
+        return changed;
+    };
+
+    bool changed = false;
+    for (int i = 0; i < m_orig_size_indices; ++i)
+        changed |= paint(paint, i, m_neighbors[i], 0);
+    return changed;
+}
+
 void TriangleSelector::refine_triangle_recursive(int facet_idx, const Vec3i32 &neighbors, const std::function<bool(int)> &should_split)
 {
     if (!m_triangles[facet_idx].valid())
