@@ -6374,6 +6374,72 @@ void PrintConfigDef::init_fff_params()
     def->max = 10;
     def->set_default_value(new ConfigOptionInt(1));
 
+    def = this->add("prime_tower_taper", coBool);
+    def->label = L("Tapered tower");
+    def->tooltip = L("Surround the prime tower with a tapered shell shaped like a truncated pyramid: wide at the base and "
+                     "narrowing with height until it meets the tower. The wider base resists tipping and lateral knocks "
+                     "from the nozzle. The purge area inside the tower is unchanged.");
+    def->mode = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+
+    def = this->add("prime_tower_taper_base_offset", coFloat);
+    def->label = L("Taper base offset");
+    def->tooltip = L("How far the tapered shell extends beyond the tower wall on each side at the first layer. "
+                     "The shell narrows from this width to the tower wall with height. "
+                     "Set to 0 to size it automatically from the base-to-top width ratio.");
+    def->sidetext = "mm";	// milimeters, don't need translation
+    def->mode = comAdvanced;
+    def->min = 0.;
+    def->max = 50.;
+    def->set_default_value(new ConfigOptionFloat(0.));
+
+    def = this->add("prime_tower_taper_ratio", coFloat);
+    def->label = L("Base-to-top width ratio");
+    def->tooltip = L("Used when the taper base offset is 0: the base of the tapered shell is this many times as wide "
+                     "as the prime tower. 2 turns a 30 mm tower into a 60 mm base.");
+    def->mode = comAdvanced;
+    def->min = 1.;
+    def->max = 4.;
+    def->set_default_value(new ConfigOptionFloat(2.));
+
+    def = this->add("prime_tower_taper_max_angle", coFloat);
+    def->label = L("Maximum taper angle");
+    def->tooltip = L("Steepest inward lean of the tapered shell, measured from vertical. If the tower is too short to "
+                     "taper all the way back to the tower wall at this angle, the shell stays wider at the top instead "
+                     "of leaning further, so every layer stays supported by the one below.");
+    def->sidetext = "°";	// degrees, don't need translation
+    def->mode = comAdvanced;
+    def->min = 1.;
+    def->max = 45.;
+    def->set_default_value(new ConfigOptionFloat(10.));
+
+    def = this->add("prime_tower_taper_walls", coInt);
+    def->label = L("Taper walls");
+    def->tooltip = L("Number of perimeters forming the outside of the tapered shell.");
+    def->mode = comAdvanced;
+    def->min = 1;
+    def->max = 5;
+    def->set_default_value(new ConfigOptionInt(2));
+
+    def = this->add("prime_tower_taper_infill_density", coPercent);
+    def->label = L("Taper infill density");
+    def->tooltip = L("Density of the infill that ties the tapered shell to the tower. It runs one direction per layer, turned 90 degrees on the next. The first layer is always solid.");
+    def->sidetext = "%";
+    def->mode = comAdvanced;
+    def->min = 5.;
+    def->max = 100.;
+    def->set_default_value(new ConfigOptionPercent(15.));
+
+    def = this->add("prime_tower_structural_speed", coFloat);
+    def->label = L("Max structural speed");
+    def->tooltip = L("Speed limit for the solid foundation (above its first layer) and the tapered shell of the prime tower. "
+                     "These are thin, tall structures that a fast nozzle can shake or knock loose; printing them slower "
+                     "keeps the tower steady. The first layer always uses the first layer speed. 0 disables the limit.");
+    def->sidetext = "mm/s";
+    def->mode = comAdvanced;
+    def->min = 0.;
+    def->set_default_value(new ConfigOptionFloat(50.));
+
     def = this->add("prime_tower_brim_chamfer", coBool);
     def->label = L("Brim chamfer");
     def->tooltip = L("Enable gradual layer-by-layer reduction of the brim around the prime tower. "
@@ -8010,7 +8076,25 @@ double prime_tower_first_layer_brim_width(const ConfigBase &cfg)
     const ConfigOption *expansion_opt  = cfg.option("prime_tower_foundation_expansion");
     if (foundation_opt && foundation_opt->getBool() && expansion_opt)
         width = std::max(width, expansion_opt->getFloat());
-    return width;
+    // The brim / foundation is laid around the base of the tapered shell, which is widest there.
+    return width + prime_tower_taper_base_offset(cfg);
+}
+
+double prime_tower_taper_base_offset(const ConfigBase &cfg)
+{
+    const ConfigOption *taper_opt = cfg.option("prime_tower_taper");
+    if (taper_opt == nullptr || !taper_opt->getBool())
+        return 0.;
+    const ConfigOption *offset_opt = cfg.option("prime_tower_taper_base_offset");
+    const double        offset     = offset_opt ? offset_opt->getFloat() : 0.;
+    if (offset > 0.)
+        return offset;
+    // Automatic: widen the base of a prime_tower_width wide tower to ratio times that width.
+    const ConfigOption *ratio_opt = cfg.option("prime_tower_taper_ratio");
+    const ConfigOption *width_opt = cfg.option("prime_tower_width");
+    const double        ratio     = ratio_opt ? std::clamp(ratio_opt->getFloat(), 1., 4.) : 2.;
+    const double        width     = width_opt ? std::max(0., width_opt->getFloat()) : 0.;
+    return (ratio - 1.) * width / 2.;
 }
 
 double min_object_distance(const ConfigBase &cfg)

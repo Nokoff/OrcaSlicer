@@ -611,9 +611,14 @@ class StaticPrintConfig;
 double min_object_distance(const ConfigBase &cfg);
 
 // Width (mm) the prime tower's first layer extends beyond its outer wall: the brim width, or the
-// solid foundation expansion when that is enabled and wider. Use it wherever the tower footprint
-// is reserved before the tower is generated, so placement matches what gets printed.
+// solid foundation expansion when that is enabled and wider, plus the base of the tapered shell when
+// that is enabled. Use it wherever the tower footprint is reserved before the tower is generated,
+// so placement matches what gets printed.
 double prime_tower_first_layer_brim_width(const ConfigBase &cfg);
+
+// Offset (mm) of the tapered prime tower shell beyond the tower wall at the first layer: the
+// configured base offset, or (ratio - 1) / 2 * prime_tower_width when that is 0. 0 when taper is off.
+double prime_tower_taper_base_offset(const ConfigBase &cfg);
 
 // Slic3r dynamic configuration, used to override the configuration
 // per object, per modification volume or per printing material.
@@ -1535,6 +1540,13 @@ PRINT_CONFIG_CLASS_DERIVED_DEFINE(
     ((ConfigOptionBool,               prime_tower_solid_foundation))
     ((ConfigOptionFloat,              prime_tower_foundation_expansion))
     ((ConfigOptionInt,                prime_tower_foundation_layers))
+    ((ConfigOptionBool,               prime_tower_taper))
+    ((ConfigOptionFloat,              prime_tower_taper_base_offset))
+    ((ConfigOptionFloat,              prime_tower_taper_ratio))
+    ((ConfigOptionFloat,              prime_tower_taper_max_angle))
+    ((ConfigOptionInt,                prime_tower_taper_walls))
+    ((ConfigOptionPercent,            prime_tower_taper_infill_density))
+    ((ConfigOptionFloat,              prime_tower_structural_speed))
     ((ConfigOptionFloat,              prime_tower_brim_chamfer_max_width))
     ((ConfigOptionFloat,              wipe_tower_bridging))
     ((ConfigOptionPercent,            wipe_tower_extra_flow))

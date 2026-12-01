@@ -16,6 +16,7 @@
 #include "BoundingBox.hpp"
 #include "LocalesUtils.hpp"
 #include "Geometry.hpp"
+#include "Geometry/ConvexHull.hpp"
 #include "PrintConfig.hpp"
 #include "Surface.hpp"
 #include "Fill/FillRectilinear.hpp"
@@ -1451,6 +1452,12 @@ WipeTower2::WipeTower2(const PrintConfig&                     config,
     , m_solid_foundation(config.prime_tower_solid_foundation.value)
     , m_foundation_expansion(float(config.prime_tower_foundation_expansion.value))
     , m_foundation_layers(std::max(1, config.prime_tower_foundation_layers.value))
+    , m_taper(config.prime_tower_taper.value)
+    , m_taper_base_offset(float(prime_tower_taper_base_offset(config)))
+    , m_taper_max_angle(std::clamp(float(config.prime_tower_taper_max_angle.value), 1.f, 45.f))
+    , m_taper_walls(std::max(1, config.prime_tower_taper_walls.value))
+    , m_taper_infill_density(std::clamp(float(config.prime_tower_taper_infill_density.value) / 100.f, 0.05f, 1.f))
+    , m_structural_speed(std::max(0.f, float(config.prime_tower_structural_speed.value)))
     , m_wipe_tower_cone_angle(float(config.wipe_tower_cone_angle))
     , m_extra_flow(float(config.wipe_tower_extra_flow / 100.))
     , m_extra_spacing_wipe(float(config.wipe_tower_extra_spacing / 100. * config.wipe_tower_extra_flow / 100.))
@@ -2984,15 +2991,28 @@ WipeTower::ToolChangeResult WipeTower2::finish_layer_new(bool extrude_perimeter,
         m_outer_wall[m_z_pos].push_back(shift_polyline);
     }
 
+    // Tapered shell around the tower. On a foundation layer the foundation fills it solid instead,
+    // so only its outline is needed there to size the foundation.
+    const float    shell_offset = taper_offset();
+    const Polygons envelope     = update_taper_envelope(outer_wall, spacing);
+    Polygon        footprint    = outer_wall;
+    if (!envelope.empty()) {
+        if (foundation_layer)
+            footprint = *std::max_element(envelope.begin(), envelope.end(),
+                                          [](const Polygon& a, const Polygon& b) { return std::abs(a.area()) < std::abs(b.area()); });
+        else
+            footprint = extrude_taper_shell(writer, outer_wall, envelope, spacing, feedrate);
+    }
+
     // How many perimeters shall the brim have?
     int loops_num = (m_wipe_tower_brim_width + spacing / 2.f) / spacing;
     const float max_chamfer_width = 3.f;
     if (foundation_layer) {
         // The solid foundation replaces the brim on its layers, reaching out to the wider of the two.
         const bool interior_filled = m_wall_type == (int) wtwCone && first_layer; // the cone fills itself on the first layer
-        outer_wall = extrude_solid_foundation(writer, outer_wall, wt_box, spacing, feedrate, interior_filled);
+        outer_wall = extrude_solid_foundation(writer, outer_wall, footprint, wt_box, spacing, feedrate, interior_filled);
         if (is_first_layer())
-            m_wipe_tower_brim_width_real = first_layer_outer_width();
+            m_wipe_tower_brim_width_real = first_layer_outer_width() + shell_offset;
         loops_num = 0;
     } else if (!first_layer) {
         // stop print chamfer if depth changes
@@ -3010,6 +3030,12 @@ WipeTower::ToolChangeResult WipeTower2::finish_layer_new(bool extrude_perimeter,
         }
     }
 
+    // The brim is laid around the outside of the tapered shell, when there is one.
+    if (!foundation_layer)
+        outer_wall = footprint;
+    if (first_layer && !foundation_layer && is_first_layer())
+        m_wipe_tower_brim_width_real = shell_offset; // the tapered shell base, before any brim around it
+
     if (loops_num > 0) {
         for (size_t i = 0; i < loops_num; ++i) {
             outer_wall = offset(outer_wall, scaled(spacing)).front();
@@ -3020,11 +3046,11 @@ WipeTower::ToolChangeResult WipeTower2::finish_layer_new(bool extrude_perimeter,
         if (first_layer) {
             // Save actual brim width to be later passed to the Print object, which will use it
             // for skirt calculation and pass it to GLCanvas for precise preview box
-            m_wipe_tower_brim_width_real = loops_num * spacing + spacing / 2.f;
+            m_wipe_tower_brim_width_real = loops_num * spacing + spacing / 2.f + shell_offset;
         }
     }
 
-    if (extrude_perimeter || loops_num > 0 || foundation_layer) {
+    if (extrude_perimeter || loops_num > 0 || foundation_layer || !envelope.empty()) {
         writer.add_wipe_path(outer_wall, m_filpar[m_current_tool].wipe_dist);
     }
     else {
@@ -3049,18 +3075,75 @@ WipeTower::ToolChangeResult WipeTower2::finish_layer_new(bool extrude_perimeter,
     return construct_tcr_new(writer, false, m_current_tool, true, false, 0.f, false);
 }
 
+// Extrude paths nearest-first from the writer's position, so travel between them stays short. A closed
+// path (first point == last) is entered at its vertex nearest the nozzle. Travels longer than a couple
+// of line widths retract first, as generate_path() does for walls: an unretracted hop oozes, and a blob
+// left on top of the tower is what the nozzle catches on the next layer and knocks the tower over with.
+void WipeTower2::extrude_paths(WipeTowerWriter2& writer, Polylines& paths, float feedrate) const
+{
+    const float retract_length = m_filpar[m_current_tool].retract_length;
+    const float retract_speed  = m_filpar[m_current_tool].retract_speed * 60.f;
+    const float retract_over   = 2.f * m_perimeter_width;
+    std::vector<bool> done(paths.size(), false);
+    for (size_t n = 0; n < paths.size(); ++n) {
+        const Vec2f pos        = writer.pos();
+        size_t      best       = size_t(-1);
+        size_t      best_start = 0;     // vertex to enter a closed path at
+        bool        best_rev   = false; // enter an open path at its back
+        float       best_dist  = std::numeric_limits<float>::max();
+        for (size_t i = 0; i < paths.size(); ++i) {
+            const Points& pts = paths[i].points;
+            if (done[i] || pts.size() < 2)
+                continue;
+            if (pts.size() > 2 && pts.front() == pts.back()) {
+                for (size_t j = 0; j + 1 < pts.size(); ++j) {
+                    const float d = (unscaled<float>(pts[j]) - pos).squaredNorm();
+                    if (d < best_dist) { best_dist = d; best = i; best_start = j; best_rev = false; }
+                }
+            } else {
+                const float d_front = (unscaled<float>(pts.front()) - pos).squaredNorm();
+                const float d_back  = (unscaled<float>(pts.back()) - pos).squaredNorm();
+                if (d_front < best_dist) { best_dist = d_front; best = i; best_start = 0; best_rev = false; }
+                if (d_back < best_dist)  { best_dist = d_back;  best = i; best_start = 0; best_rev = true; }
+            }
+        }
+        if (best == size_t(-1))
+            break;
+        done[best] = true;
+        Polyline& pl = paths[best];
+        if (best_start > 0) {
+            // Rotate the closed loop to start (and end) at the chosen vertex.
+            pl.points.pop_back();
+            std::rotate(pl.points.begin(), pl.points.begin() + best_start, pl.points.end());
+            pl.points.push_back(pl.points.front());
+        }
+        if (best_rev)
+            pl.reverse();
+        const Vec2f start = unscaled<float>(pl.points.front());
+        if ((start - pos).norm() > retract_over && retract_length > 0.f) {
+            writer.retract(retract_length, retract_speed);
+            writer.travel(start);
+            writer.retract(-retract_length, retract_speed);
+        } else
+            writer.travel(start);
+        for (size_t j = 1; j < pl.points.size(); ++j)
+            writer.extrude(unscaled<float>(pl.points[j]), feedrate);
+    }
+}
+
 // Solid foundation of the prime tower: one perimeter around the outer edge of the foundation and a
-// 100 % monotonic fill of everything between that perimeter and the tower's outer wall, plus the
+// 100 % zig-zag fill of everything between that perimeter and the tower's outer wall, plus the
 // inside of the rib arms (which a rib wall otherwise only outlines). The inside of the tower box is
 // left alone: purges and the solid infill of finish_layer_new() already cover it, with their
 // outermost lines centred one line width in from the box edge. Paths sit on
 // extrusion spacing so neighbouring lines bond without overlapping the wall or each other.
 // Returns the outermost loop printed (or outer_wall when there is none) for the wipe to follow.
-Polygon WipeTower2::extrude_solid_foundation(WipeTowerWriter2& writer, const Polygon& outer_wall, const WipeTower::box_coordinates& wt_box,
-                                             float spacing, float feedrate, bool interior_filled)
+Polygon WipeTower2::extrude_solid_foundation(WipeTowerWriter2& writer, const Polygon& outer_wall, const Polygon& footprint,
+                                             const WipeTower::box_coordinates& wt_box, float spacing, float feedrate, bool interior_filled)
 {
     const float outer_width = first_layer_outer_width();
     const float half        = float(scaled(spacing / 2.f));
+    feedrate                = structural_feedrate(feedrate);
 
     // Material already laid down this layer: the outer wall stroke and the purges / infill inside the
     // tower box, whose outer edge is half a line in from the box edge (or the whole wall interior when
@@ -3069,18 +3152,23 @@ Polygon WipeTower2::extrude_solid_foundation(WipeTowerWriter2& writer, const Pol
     append(occupied, offset(generate_rectange_polygon(wt_box.ld, wt_box.ru), -half));
     occupied = union_(occupied);
 
-    // Outer perimeter of the foundation, its outer edge exactly outer_width beyond the wall centreline.
+    // Outer perimeter of the foundation, its outer edge exactly outer_width beyond the footprint
+    // (the wall, or the base of the tapered shell, both measured on their centreline).
+    // Its convex hull: resistance to tipping comes from how far the contact patch reaches, so the
+    // notches between rib arms are worth filling, and a convex outline has no inside corners to lift.
     Polygons contour;
     if (outer_width > spacing)
-        contour = offset(outer_wall, float(scaled(outer_width - spacing / 2.f)));
+        contour = offset(Geometry::convex_hull(footprint.points), float(scaled(outer_width - spacing / 2.f)), ClipperLib::jtRound, scaled(0.05));
 
     // Area to fill: inside the foundation perimeter's inner edge, outside anything already printed.
-    const Polygons   fill_limit = contour.empty() ? offset(outer_wall, -half) : offset(contour, -half);
+    const Polygons   fill_limit = contour.empty() ? offset(footprint, half) : offset(contour, -half);
     const ExPolygons fill_area  = diff_ex(fill_limit, occupied);
 
     Polylines fill_lines;
     if (!fill_area.empty()) {
-        std::unique_ptr<Fill> filler(Fill::new_from_type(ipMonotonicLine));
+        // Rectilinear joins its lines into a continuous zig-zag: far fewer starts and stops (each a
+        // potential blob) than separate lines, and the turns lie along the edge where they anchor.
+        std::unique_ptr<Fill> filler(Fill::new_from_type(ipRectilinear));
         // Cross alternate foundation layers so each one bonds across the lines of the one below.
         filler->angle   = float(Geometry::deg2rad(layers_from_first() % 2 == 0 ? 45. : -45.));
         filler->spacing = spacing;
@@ -3094,34 +3182,10 @@ Polygon WipeTower2::extrude_solid_foundation(WipeTowerWriter2& writer, const Pol
     }
 
     writer.append("; CP SOLID FOUNDATION START\n");
-    for (const Polygon& loop : contour)
-        writer.polygon(loop, feedrate);
-
-    // Emit fill lines nearest-first so travel between them stays short.
-    std::vector<bool> done(fill_lines.size(), false);
-    for (size_t n = 0; n < fill_lines.size(); ++n) {
-        const Vec2f pos       = writer.pos();
-        size_t      best      = size_t(-1);
-        bool        best_rev  = false;
-        float       best_dist = std::numeric_limits<float>::max();
-        for (size_t i = 0; i < fill_lines.size(); ++i) {
-            if (done[i] || fill_lines[i].points.size() < 2)
-                continue;
-            const float d_front = (unscaled<float>(fill_lines[i].points.front()) - pos).squaredNorm();
-            const float d_back  = (unscaled<float>(fill_lines[i].points.back()) - pos).squaredNorm();
-            if (d_front < best_dist) { best_dist = d_front; best = i; best_rev = false; }
-            if (d_back < best_dist)  { best_dist = d_back;  best = i; best_rev = true; }
-        }
-        if (best == size_t(-1))
-            break;
-        done[best] = true;
-        Polyline& pl = fill_lines[best];
-        if (best_rev)
-            pl.reverse();
-        writer.travel(unscaled<float>(pl.points.front()));
-        for (size_t j = 1; j < pl.points.size(); ++j)
-            writer.extrude(unscaled<float>(pl.points[j]), feedrate);
-    }
+    // Perimeter first for a clean edge, then the fill anchored against it.
+    Polylines contour_paths = to_polylines(contour);
+    extrude_paths(writer, contour_paths, feedrate);
+    extrude_paths(writer, fill_lines, feedrate);
     writer.append("; CP SOLID FOUNDATION END\n");
 
     for (const Polygon& loop : contour)
@@ -3131,6 +3195,117 @@ Polygon WipeTower2::extrude_solid_foundation(WipeTowerWriter2& writer, const Pol
         return outer_wall;
     // offset() of a single convex-ish wall yields one loop; take the largest if it ever splits.
     return *std::max_element(contour.begin(), contour.end(),
+                             [](const Polygon& a, const Polygon& b) { return std::abs(a.area()) < std::abs(b.area()); });
+}
+
+float WipeTower2::taper_offset() const
+{
+    const int layer_idx = layers_from_first();
+    if (!m_taper || m_taper_base_offset <= 0.f || layer_idx < 0)
+        return 0.f;
+    // Height above the first tower layer, so the first layer gets exactly the configured base offset.
+    const float z0     = m_plan[m_first_layer_idx].z;
+    const float z      = m_layer_info->z - z0;
+    const float height = std::max(m_wipe_tower_height - z0, float(EPSILON));
+    // Taper back to the wall at the top of the tower, but never lean in more steeply than the maximum
+    // angle: a short tower keeps a wider top instead.
+    const float slope = std::min(m_taper_base_offset / height, float(std::tan(Geometry::deg2rad(double(m_taper_max_angle)))));
+    return std::max(0.f, m_taper_base_offset - slope * z);
+}
+
+Polygons WipeTower2::update_taper_envelope(const Polygon& outer_wall, float spacing)
+{
+    const int layer_idx = layers_from_first();
+    if (!m_taper || m_taper_base_offset <= 0.f || layer_idx < 0)
+        return {};
+    if (layer_idx > 0 && m_taper_envelope.empty())
+        return {}; // merged into the tower below: stays merged
+
+    // Envelopes are kept in tower coordinates that do not move between layers: the writer adds this
+    // shift to everything it emits, and the shift changes as the tower is recentred on shallower layers.
+    const coord_t  y_shift = scaled(m_y_shift - (m_current_shape == SHAPE_REVERSED ? m_layer_info->toolchanges_depth() : 0.f));
+    const double   arc_tol = scaled(0.05);
+    Polygon        core    = outer_wall;
+    core.translate(0, y_shift);
+
+    // Linear taper target, then limited by the previous layer.
+    // Taper the convex hull of the tower: a rounded, convex shell resists tipping in every direction
+    // (a rib tower otherwise gets a cross-shaped shell with weak inside corners).
+    const float target_offset = taper_offset();
+    Polygons    envelope      = target_offset > 0.f ?
+                                    offset(Geometry::convex_hull(core.points), float(scaled(target_offset)), ClipperLib::jtRound, arc_tol) :
+                                    Polygons{};
+    if (layer_idx > 0) {
+        // Step in by at most the maximum taper angle, so the shell stays supported by the layer below...
+        const float step = m_layer_info->height * float(std::tan(Geometry::deg2rad(double(m_taper_max_angle))));
+        envelope = union_(envelope, offset(m_taper_envelope, -float(scaled(step)), ClipperLib::jtRound, arc_tol));
+        // ...never reach outside it, which would print over air...
+        envelope = intersection(envelope, m_taper_envelope);
+    }
+    // ...and always enclose the tower wall itself.
+    if (!envelope.empty())
+        envelope = union_(envelope, Polygons{ core });
+
+    // Once the envelope no longer clears the wall by a loop width anywhere, the shell has merged into the tower.
+    if (diff(envelope, offset(core, float(scaled(spacing)))).empty())
+        envelope.clear();
+
+    m_taper_envelope = envelope;
+    for (Polygon& p : envelope)
+        p.translate(0, -y_shift);
+    return envelope;
+}
+
+// Tapered shell: m_taper_walls loops inside the envelope (the outermost on it) and sparse infill between
+// the innermost loop and the tower wall tying the two together. The first layer is filled solid for
+// adhesion. Loop sections that would crowd the wall stroke are clipped away, so where the envelope
+// closes in on the tower the shell merges into it. Returns the outermost loop.
+Polygon WipeTower2::extrude_taper_shell(WipeTowerWriter2& writer, const Polygon& outer_wall, const Polygons& envelope, float spacing, float feedrate)
+{
+    const float  half    = float(scaled(spacing / 2.f));
+    const double arc_tol = scaled(0.05);
+    feedrate             = structural_feedrate(feedrate);
+    // Loop centrelines must stay a full line width from the wall centreline to not overlap its stroke.
+    const Polygons wall_clearance = offset(outer_wall, float(scaled(spacing)));
+
+    writer.append("; CP TAPER SHELL START\n");
+    float inner_edge = 0.f; // inward offset (mm) of the inner edge of the innermost loop printed
+    for (int k = 0; k < m_taper_walls; ++k) {
+        const Polygons loops = k == 0 ? envelope : offset(envelope, -float(scaled(float(k) * spacing)), ClipperLib::jtRound, arc_tol);
+        Polylines      paths = diff_pl(to_polylines(loops), wall_clearance);
+        if (paths.empty())
+            break;
+        for (const Polyline& pl : paths) {
+            Polyline shifted = pl;
+            shifted.translate(0, scaled(m_y_shift));
+            m_outer_wall[m_z_pos].push_back(shifted);
+        }
+        extrude_paths(writer, paths, feedrate);
+        inner_edge = float(k) * spacing + spacing / 2.f;
+    }
+
+    // Infill between the inner edge of the innermost loop and the outer edge of the wall stroke.
+    if (inner_edge > 0.f) {
+        const ExPolygons area  = diff_ex(offset(envelope, -float(scaled(inner_edge)), ClipperLib::jtRound, arc_tol), offset(outer_wall, half));
+        const bool       solid = is_first_layer();
+        // One direction per layer, turned 90 degrees on the next: a cross-hatch across layers without the
+        // nozzle crossing its own fresh lines within a layer (a grid does, and builds bumps at every crossing).
+        std::unique_ptr<Fill> filler(Fill::new_from_type(ipRectilinear));
+        filler->angle    = float(Geometry::deg2rad(layers_from_first() % 2 == 0 ? 45. : -45.));
+        filler->spacing  = spacing;
+        FillParams params;
+        params.density = solid ? 1.f : m_taper_infill_density;
+        Polylines lines;
+        for (const ExPolygon& expoly : area) {
+            Surface surface(stInternal, expoly);
+            filler->bounding_box = get_extents(expoly);
+            append(lines, filler->fill_surface(&surface, params));
+        }
+        extrude_paths(writer, lines, feedrate);
+    }
+    writer.append("; CP TAPER SHELL END\n");
+
+    return *std::max_element(envelope.begin(), envelope.end(),
                              [](const Polygon& a, const Polygon& b) { return std::abs(a.area()) < std::abs(b.area()); });
 }
 

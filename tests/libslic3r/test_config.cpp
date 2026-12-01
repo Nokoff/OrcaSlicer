@@ -52,6 +52,23 @@ TEST_CASE("Prime tower solid foundation footprint", "[Config][WipeTower]")
         config.set_key_value("prime_tower_brim_width", new ConfigOptionFloat(15.));
         REQUIRE(prime_tower_first_layer_brim_width(config) == 15.);
     }
+    SECTION("a tapered shell adds its base offset under the brim or foundation") {
+        config.set_key_value("prime_tower_taper", new ConfigOptionBool(true));
+        config.set_key_value("prime_tower_taper_base_offset", new ConfigOptionFloat(15.));
+        REQUIRE(prime_tower_first_layer_brim_width(config) == 18.);
+        config.set_key_value("prime_tower_solid_foundation", new ConfigOptionBool(true));
+        REQUIRE(prime_tower_first_layer_brim_width(config) == 25.);
+    }
+    SECTION("a zero base offset sizes the taper from the width ratio") {
+        config.set_key_value("prime_tower_taper", new ConfigOptionBool(true));
+        config.set_key_value("prime_tower_taper_base_offset", new ConfigOptionFloat(0.));
+        config.set_key_value("prime_tower_width", new ConfigOptionFloat(30.));
+        config.set_key_value("prime_tower_taper_ratio", new ConfigOptionFloat(2.));
+        REQUIRE(prime_tower_taper_base_offset(config) == 15.);
+        REQUIRE(prime_tower_first_layer_brim_width(config) == 18.);
+        config.set_key_value("prime_tower_taper", new ConfigOptionBool(false));
+        REQUIRE(prime_tower_taper_base_offset(config) == 0.);
+    }
     SECTION("a config without the foundation keys falls back to the brim") {
         DynamicPrintConfig partial;
         partial.set_key_value("prime_tower_brim_width", new ConfigOptionFloat(4.));

@@ -290,6 +290,18 @@ private:
     bool   m_solid_foundation       = false; // Print the bottom layers as a fully solid foundation
     float  m_foundation_expansion   = 0.f;   // How far the solid foundation reaches past the outer wall (mm)
     int    m_foundation_layers      = 1;     // Number of solid foundation layers
+    bool   m_taper                  = false; // Tapered (truncated pyramid) shell around the tower
+    float  m_taper_base_offset      = 0.f;   // Shell offset beyond the tower wall at the first layer (mm)
+    float  m_taper_max_angle        = 10.f;  // Steepest inward lean of the shell from vertical (deg)
+    int    m_taper_walls            = 2;     // Perimeters forming the outside of the shell
+    float  m_taper_infill_density   = 0.15f; // Infill density tying the shell to the tower (0..1)
+    Polygons m_taper_envelope;               // Shell outline of the previous layer, in bed-relative tower coordinates
+    float  m_structural_speed       = 0.f;   // Speed cap (mm/s) for foundation (above layer 1) and shell, 0 = none
+    // Feedrate (mm/min) for structural foundation / shell extrusion, given the layer's normal feedrate.
+    float structural_feedrate(float feedrate) const
+    { return (m_structural_speed > 0.f && !is_first_layer()) ? std::min(feedrate, m_structural_speed * 60.f) : feedrate; }
+    // Extrudes open paths nearest-first, retracting over travels long enough to ooze.
+    void  extrude_paths(WipeTowerWriter2& writer, Polylines& paths, float feedrate) const;
 	float  m_wipe_tower_rotation_angle = 0.f; // Wipe tower rotation angle in degrees (with respect to x axis)
     float  m_internal_rotation  = 0.f;
 	float  m_y_shift			= 0.f;  // y shift passed to writer
@@ -362,11 +374,21 @@ private:
     // Index of the current layer counted from the first printed tower layer, or -1 before it.
     int  layers_from_first() const { return m_first_layer_idx == size_t(-1) ? -1 : int(m_layer_info - m_plan.begin()) - int(m_first_layer_idx); }
     bool is_foundation_layer() const { const int idx = layers_from_first(); return m_solid_foundation && idx >= 0 && idx < m_foundation_layers; }
+    // Target offset (mm) of the tapered shell beyond the tower wall at the current layer, 0 when there is none.
+    float taper_offset() const;
+    // Outline of the tapered shell at the current layer (layer-local coordinates), empty once it has merged
+    // into the tower. Built bottom-up: it follows the linear taper target but never steps in faster than
+    // the maximum taper angle, never grows outward and always encloses the tower wall, so the shell stays
+    // continuous even where the tower itself shrinks abruptly. Call once per layer, in layer order.
+    Polygons update_taper_envelope(const Polygon& outer_wall, float spacing);
+    // Prints the tapered shell around outer_wall inside envelope; returns the shell's outermost loop.
+    Polygon extrude_taper_shell(WipeTowerWriter2& writer, const Polygon& outer_wall, const Polygons& envelope, float spacing, float feedrate);
     // Width the first layer reaches past the outer wall: brim width, or the foundation expansion if wider.
     float first_layer_outer_width() const { return m_solid_foundation ? std::max(m_wipe_tower_brim_width, m_foundation_expansion) : m_wipe_tower_brim_width; }
     // Solid fill of the foundation ring around (and the rib arms inside) the outer wall; returns the outermost loop.
-    Polygon extrude_solid_foundation(WipeTowerWriter2& writer, const Polygon& outer_wall, const WipeTower::box_coordinates& wt_box,
-                                     float spacing, float feedrate, bool interior_filled);
+    // footprint is the outermost structure of the layer (the tapered shell's outer loop, or outer_wall).
+    Polygon extrude_solid_foundation(WipeTowerWriter2& writer, const Polygon& outer_wall, const Polygon& footprint,
+                                     const WipeTower::box_coordinates& wt_box, float spacing, float feedrate, bool interior_filled);
 
 	// Calculates extrusion flow needed to produce required line width for given layer height
 	float extrusion_flow(float layer_height = -1.f) const	// negative layer_height - return current m_extrusion_flow
