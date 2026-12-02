@@ -1,0 +1,6 @@
+#!/bin/sh
+# A merge that stopped on conflicts is concluded with "git commit", which skips
+# pre-merge-commit, so run the same check here while a merge is in progress.
+if [ -f "$(git rev-parse --git-path MERGE_HEAD)" ]; then
+    exec python -I scripts/packaging/check_my_files_nav.py --bundle
+fi

@@ -2,6 +2,11 @@ body {
 	display: block;
 }
 
+/* Shown beside the home page's sidebar, so it gets less width than home.css assumes. */
+#RightBoard {
+	min-width: 0;
+}
+
 #ContentBoard {
 	padding: 0px 40px;
 }

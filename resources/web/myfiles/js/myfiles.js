@@ -27,14 +27,29 @@ function EscapeHtml(text)
 		.replace(/'/g, '&#39;');
 }
 
+function IsInHomeOverlay()
+{
+	return window.parent && window.parent !== window;
+}
+
 function SendMyFilesMessage(message)
 {
-	if (window.parent && window.parent !== window && window.parent.sendMessage) {
-		window.parent.sendMessage(message);
+	// Shown over the home page, which is served from another origin and relays to the slicer.
+	if (IsInHomeOverlay()) {
+		window.parent.postMessage({ orcaMyFilesRequest: message }, '*');
 		return;
 	}
 	SendWXMessage(message);
 }
+
+window.addEventListener('message', function (e) {
+	if (!IsInHomeOverlay() || e.source !== window.parent || !e.data)
+		return;
+	if (e.data.orcaMyFiles)
+		HandleStudio(typeof e.data.orcaMyFiles === 'string' ? JSON.parse(e.data.orcaMyFiles) : e.data.orcaMyFiles);
+	else if (e.data.orcaMyFilesShown)
+		SendMsg_GetMyFiles();
+});
 
 function OnInit()
 {

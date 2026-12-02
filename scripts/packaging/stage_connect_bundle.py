@@ -205,6 +205,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--cache-dir", type=Path, help="archive cache directory")
     parser.add_argument("--colour-match-fix", action="store_true", help="apply the version-checked local hue-preserving matcher")
     parser.add_argument("--printer-select-fix", action="store_true", help="stop Print Preprocessing pre-selecting an unloaded printer")
+    parser.add_argument("--my-files-nav", action="store_true", help="add My Files to the home page side navigation")
     return parser.parse_args()
 
 
@@ -250,6 +251,11 @@ def main() -> int:
             from patch_connect_printer_select import patch_web as patch_printer_select
 
             patch_printer_select(web_sources[0])
+
+        if args.my_files_nav:
+            from patch_connect_my_files_nav import patch_web as patch_my_files_nav
+
+            patch_my_files_nav(web_sources[0])
 
         remove_stale_cli_files(resources_dir, asset_keys)
         replace_directory(web_sources[0], resources_dir / "web" / "flutter_web", resources_dir)
