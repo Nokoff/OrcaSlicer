@@ -1,0 +1,6 @@
+#pragma once
+
+// Generated from version.inc. Fork release shown to users; Snapmaker_VERSION
+// stays upstream's because project files and printers depend on it.
+#define NOKOFF_RELEASE "@NOKOFF_RELEASE@"
+#define NOKOFF_VERSION "@NOKOFF_VERSION@"
