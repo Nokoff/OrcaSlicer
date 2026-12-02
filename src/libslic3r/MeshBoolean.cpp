@@ -13,6 +13,8 @@
 #include <limits>
 #include <map>
 #include <numeric>
+#include <tuple>
+#include <utility>
 // Include igl first. It defines "L" macro which then clashes with our localization
 #include <igl/copyleft/cgal/mesh_boolean.h>
 #undef L
@@ -1084,6 +1086,123 @@ static bool subtracts_entire_source(const TriangleMesh& source, const TriangleMe
     }
 }
 
+// Recover closed shells from zero-thickness sheets and edge contacts. Keep the
+// original face IDs so Difference can transfer paint to the surviving surfaces.
+static bool prepare_difference_source(const indexed_triangle_set& source, McutMesh& repaired)
+{
+    using FaceKey = std::array<int, 3>;
+    std::vector<std::pair<FaceKey, size_t>> sorted_faces;
+    sorted_faces.reserve(source.indices.size());
+    for (size_t i = 0; i < source.indices.size(); ++i) {
+        const auto& face = source.indices[i];
+        FaceKey key{face[0], face[1], face[2]};
+        std::sort(key.begin(), key.end());
+        sorted_faces.emplace_back(key, i);
+    }
+    std::sort(sorted_faces.begin(), sorted_faces.end());
+    auto direction = [&](size_t id) {
+        const auto& f = source.indices[id];
+        return (f[0] < f[1]) ^ (f[1] < f[2]) ^ (f[2] < f[0]);
+    };
+    std::vector<bool> discarded(source.indices.size(), false);
+    bool changed = false;
+    for (size_t i = 0; i < sorted_faces.size();) {
+        size_t end = i + 1;
+        while (end < sorted_faces.size() && sorted_faces[end].first == sorted_faces[i].first)
+            ++end;
+        const auto& key = sorted_faces[i].first;
+        if (end - i == 2 && key[0] != key[1] && key[1] != key[2] &&
+            direction(sorted_faces[i].second) != direction(sorted_faces[i + 1].second)) {
+            discarded[sorted_faces[i].second] = discarded[sorted_faces[i + 1].second] = true;
+            changed = true;
+        }
+        i = end;
+    }
+
+    indexed_triangle_set mesh;
+    mesh.vertices = source.vertices;
+    mesh.indices.reserve(source.indices.size());
+    std::vector<size_t> original_ids;
+    original_ids.reserve(source.indices.size());
+    for (size_t i = 0; i < source.indices.size(); ++i) {
+        if (!discarded[i]) {
+            mesh.indices.push_back(source.indices[i]);
+            original_ids.push_back(i);
+        }
+    }
+    if (mesh.indices.empty())
+        return false;
+
+    struct Edge {
+        int low, high;
+        int face, side;
+        bool forward;
+    };
+    std::vector<Edge> edges;
+    edges.reserve(mesh.indices.size() * 3);
+    for (int i = 0; i < mesh.indices.size(); ++i) {
+        const auto& face = mesh.indices[i];
+        for (int side = 0; side < 3; ++side) {
+            const int a = face[side], b = face[(side + 1) % 3];
+            if (a == b)
+                return false;
+            edges.push_back({std::min(a, b), std::max(a, b), i, side, a < b});
+        }
+    }
+    std::sort(edges.begin(), edges.end(), [](const Edge& a, const Edge& b) {
+        return std::tie(a.low, a.high) < std::tie(b.low, b.high);
+    });
+    std::vector<Vec3i32> neighbors(mesh.indices.size(), Vec3i32::Constant(-1));
+    std::vector<std::pair<size_t, size_t>> contacts;
+    for (size_t i = 0; i < edges.size();) {
+        size_t end = i + 1;
+        while (end < edges.size() && edges[end].low == edges[i].low && edges[end].high == edges[i].high)
+            ++end;
+        if (end - i == 2 && edges[i].forward != edges[i + 1].forward) {
+            const auto& a = edges[i];
+            const auto& b = edges[i + 1];
+            neighbors[a.face][a.side] = b.face;
+            neighbors[b.face][b.side] = a.face;
+        } else if (end - i >= 4 && (end - i) % 2 == 0) {
+            contacts.emplace_back(i, end);
+            changed = true;
+        } else {
+            return false;
+        }
+        i = end;
+    }
+    if (!changed)
+        return false;
+
+    std::vector<indexed_triangle_set> parts;
+    std::vector<std::vector<size_t>> part_faces;
+    its_split(ItsNeighborsWrapper{mesh, std::as_const(neighbors)}, std::back_inserter(parts), &part_faces);
+    std::vector<size_t> shell(mesh.indices.size());
+    for (size_t part = 0; part < part_faces.size(); ++part)
+        for (size_t face : part_faces[part])
+            shell[face] = part;
+
+    // Every contact must be two oppositely directed edges per shell.
+    for (const auto& [begin, end] : contacts) {
+        std::map<size_t, std::array<size_t, 2>> uses;
+        for (size_t i = begin; i < end; ++i)
+            ++uses[shell[edges[i].face]][edges[i].forward];
+        for (const auto& entry : uses)
+            if (entry.second != std::array<size_t, 2>{1, 1})
+                return false;
+    }
+
+    indexed_triangle_set combined;
+    for (size_t part = 0; part < parts.size(); ++part) {
+        its_merge(combined, parts[part]);
+        for (size_t face : part_faces[part])
+            repaired.source_face_ids.push_back(original_ids[face]);
+    }
+    triangle_mesh_to_mcut(TriangleMesh(std::move(combined)), repaired);
+    repaired.source_faces.assign(repaired.source_face_ids.size(), 1);
+    return true;
+}
+
 bool make_boolean(const TriangleMesh& src_mesh, const TriangleMesh& cut_mesh, BooleanResult& result, const std::string& boolean_opts)
 {
     result = BooleanResult{};
@@ -1097,6 +1216,11 @@ bool make_boolean(const TriangleMesh& src_mesh, const TriangleMesh& cut_mesh, Bo
     srcMesh.source_face_ids.resize(srcMesh.faceSizesArray.size());
     std::iota(srcMesh.source_face_ids.begin(), srcMesh.source_face_ids.end(), size_t(0));
     cutMesh.source_face_ids.assign(cutMesh.faceSizesArray.size(), no_source_face);
+    if (boolean_opts == "A_NOT_B") {
+        McutMesh repaired;
+        if (prepare_difference_source(src_mesh.its, repaired))
+            srcMesh = std::move(repaired);
+    }
     if (!do_boolean(srcMesh, cutMesh, boolean_opts)) {
         result.failure = BooleanFailure::OperationFailed;
         return false;

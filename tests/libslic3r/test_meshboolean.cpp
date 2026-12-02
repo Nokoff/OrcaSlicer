@@ -122,6 +122,46 @@ TEST_CASE("MCUT retains face IDs for coincident disconnected source components",
     CHECK(from_cutter);
 }
 
+TEST_CASE("MCUT removes a zero-thickness sheet before subtracting from the source", "[MeshBoolean]")
+{
+    TriangleMesh target = make_cube(10., 10., 10.);
+    const size_t solid_face_count = target.its.indices.size();
+    const int a = target.its.indices.front()[1];
+    const int b = target.its.indices.front()[2];
+    const int tip = static_cast<int>(target.its.vertices.size());
+    target.its.vertices.emplace_back(5.f, 3.f, 5.f);
+    target.its.indices.emplace_back(a, b, tip);
+    target.its.indices.emplace_back(a, tip, b);
+    TriangleMesh cutter = make_cube(4., 4., 12.);
+    cutter.translate(Vec3f(3.f, 0.f, 0.f));
+
+    MeshBoolean::mcut::BooleanResult result;
+    REQUIRE(MeshBoolean::mcut::make_boolean(target, cutter, result, "A_NOT_B"));
+    REQUIRE_FALSE(result.mesh.empty());
+    CHECK(result.mesh.volume() < target.volume());
+    CHECK(its_num_open_edges(result.mesh.its) == 0);
+    for (size_t face = 0; face < result.source_faces.size(); ++face)
+        if (result.source_faces[face])
+            CHECK(result.source_face_ids[face] < solid_face_count);
+}
+
+TEST_CASE("MCUT can subtract from solids joined only along an edge", "[MeshBoolean]")
+{
+    TriangleMesh target = make_cube(10., 10., 10.);
+    TriangleMesh second = target;
+    second.translate(Vec3f(10.f, 10.f, 0.f));
+    target.merge(second);
+    its_merge_vertices(target.its);
+    TriangleMesh cutter = make_cube(4., 4., 12.);
+    cutter.translate(Vec3f(3.f, 0.f, 0.f));
+
+    MeshBoolean::mcut::BooleanResult result;
+    REQUIRE(MeshBoolean::mcut::make_boolean(target, cutter, result, "A_NOT_B"));
+    REQUIRE_FALSE(result.mesh.empty());
+    CHECK(result.mesh.volume() < target.volume());
+    CHECK(its_num_open_edges(result.mesh.its) == 0);
+}
+
 TEST_CASE("MCUT reports subtracting the complete target as a valid empty result", "[MeshBoolean]")
 {
     TriangleMesh target = make_cube(10., 10., 10.);
