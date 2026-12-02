@@ -28,7 +28,7 @@ if ($LASTEXITCODE -ne 0) { throw "CMake installation into the payload failed." }
 & python -B (Join-Path $repository "scripts\packaging\stage_connect_bundle.py") `
     --lock (Join-Path $repository ".github\connect-bundle.lock.json") `
     --platform windows-x64 --resources-dir (Join-Path $payload "resources") `
-    --cache-dir (Join-Path $build "connect-bundle-cache")
+    --cache-dir (Join-Path $build "connect-bundle-cache") --printer-select-fix
 if ($LASTEXITCODE -ne 0) { throw "Connection runtime staging failed." }
 $architecture = ""
 $cache = Get-Content -LiteralPath (Join-Path $build "CMakeCache.txt")
@@ -53,6 +53,7 @@ $sourceChanges = @(& git -C $repository status --porcelain)
     launcher = "$launcher.exe"
     appSha256 = (Get-FileHash -LiteralPath (Join-Path $payload "Snapmaker_Orca$architecture.dll")).Hash.ToLower()
     colourMatchPatch = $false
+    printerSelectPatch = $true
 } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $payload "local-build-info.json") -Encoding utf8
 
 $output = Join-Path $build "installer"
