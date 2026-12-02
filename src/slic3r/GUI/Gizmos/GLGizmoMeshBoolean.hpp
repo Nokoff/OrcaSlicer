@@ -6,6 +6,7 @@
 #include "slic3r/GUI/GLModel.hpp"
 #include "libslic3r/Model.hpp"
 
+#include <array>
 #include <atomic>
 #include <limits>
 #include <mutex>
@@ -89,7 +90,7 @@ protected:
     void on_save(cereal::BinaryOutputArchive &ar) const override;
 
 private:
-    enum class CutterKind { Mesh, Box, Cylinder, Sphere, Brush };
+    enum class CutterKind { Mesh, Box, Cylinder, Sphere, Brush, Polygon, Cube };
 
     struct PreviewSurface
     {
@@ -154,6 +155,7 @@ private:
         bool done = false;
         bool success = false;
         Preview snapshot;
+        bool apply_on_completion = false;
         TriangleMesh mesh;
         std::vector<uint8_t> source_faces;
         std::vector<PreviewFacetData> surfaces;
@@ -196,16 +198,26 @@ private:
     std::vector<HiddenPreviewVolume> m_preview_hidden_volumes;
 
     void generate_new_volume(bool delete_input, const TriangleMesh& mesh_result, PreviewAnnotations&& annotations);
+    std::vector<Vec2d> m_polygon_points;
+    Eigen::Matrix4d m_polygon_view_projection = Eigen::Matrix4d::Identity();
+    std::array<int, 4> m_polygon_viewport{};
+    int m_polygon_instance_idx = -1;
+    Transform3d m_polygon_instance_transform = Transform3d::Identity();
+    double m_cube_side = 10.0;
+
+    bool click_cutter() const;
+    void finish_polygon();
+    TriangleMesh make_polygon_cutter_mesh() const;
     void initialize_cutter_position();
     TriangleMesh make_primitive_cutter_mesh() const;
     TriangleMesh make_brush_cutter_mesh() const;
     void update_cutter_preview();
     void render_cutter_preview();
     void render_brush_cursor();
-    bool create_preview(const std::string& operation, bool delete_input);
+    bool create_preview(const std::string& operation, bool delete_input, bool apply_on_completion = false);
     void finish_preview(Preview preview, TriangleMesh mesh, std::vector<uint8_t> source_faces,
                         std::vector<PreviewFacetData> surfaces);
-    void poll_preview_work();
+    bool poll_preview_work();
     void cancel_preview_work();
     bool preview_is_current() const;
     void apply_preview();
