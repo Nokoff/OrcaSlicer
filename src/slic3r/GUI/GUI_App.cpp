@@ -9,6 +9,7 @@
 #include "slic3r/GUI/UserManager.hpp"
 #include "slic3r/GUI/TaskManager.hpp"
 #include "format.hpp"
+#include "NokoffVersion.hpp"
 #include "common_func/common_func.hpp"
 #include "Downloader.hpp"
 
@@ -654,7 +655,7 @@ private:
             title    = "Snapmaker Orca";
             version  = std::string("V") + Snapmaker_VERSION;
             // Marks this build as our fork rather than upstream Snapmaker Orca.
-            forkText = "Nokoff version";
+            forkText = "Nokoff release " NOKOFF_RELEASE;
             const auto release_version = Semver::parse(Snapmaker_VERSION);
             const char* prerelease = release_version ? release_version->prerelease() : nullptr;
             betaText = prerelease != nullptr && std::string(prerelease).find("beta") != std::string::npos ?
@@ -5558,7 +5559,7 @@ std::string GUI_App::format_display_version()
 {
     if (!version_display.empty()) return version_display;
 
-    version_display = std::string("Snapmaker Orca ") + Snapmaker_VERSION;
+    version_display = std::string("Snapmaker Orca ") + NOKOFF_VERSION;
     return version_display;
 }
 

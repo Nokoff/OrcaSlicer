@@ -20,6 +20,14 @@ set(ORCA_VERSION_PATCH ${CMAKE_MATCH_3})
 
 set(SLIC3R_VERSION "01.10.01.50")
 
+# Nokoff fork release, counted from 1 for each Snapmaker version above. Bump it
+# for every published release so builds can be told apart. It is shown on the
+# splash screen, in About, in the installer, and is the release tag suffix
+# (v2.4.2-nokoff.3). Snapmaker_VERSION stays upstream's: it goes into project
+# files and the printer handshake.
+set(NOKOFF_RELEASE "3")
+set(NOKOFF_VERSION "${Snapmaker_VERSION}-nokoff.${NOKOFF_RELEASE}")
+
 if (NOT DEFINED ORCA_UPDATER_SIG_KEY)
     set(ORCA_UPDATER_SIG_KEY "" CACHE STRING "Base64url encoded updater signature key")
 endif()

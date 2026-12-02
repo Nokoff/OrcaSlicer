@@ -778,6 +778,9 @@ configure_file(${CMAKE_CURRENT_SOURCE_DIR}/GeneratedConfig.hpp.in
                @ONLY)
 
 add_library(libslic3r_gui STATIC ${SLIC3R_GUI_SOURCES})
+# Fork release marker from version.inc; a header rather than a definition so a
+# bump rebuilds only the few files that show it.
+configure_file(GUI/NokoffVersion.hpp.in ${CMAKE_CURRENT_BINARY_DIR}/NokoffVersion.hpp @ONLY)
 if(WIN32 AND SLIC3R_WIDGET_INSPECTOR)
     target_compile_definitions(libslic3r_gui PRIVATE ORCA_WIDGET_INSPECTOR)
 endif()

@@ -1059,7 +1059,7 @@ set (CPACK_PACKAGE_VENDOR "Snapmaker")
 set (CPACK_PACKAGE_VERSION_MAJOR "${ORCA_VERSION_MAJOR}")
 set (CPACK_PACKAGE_VERSION_MINOR "${ORCA_VERSION_MINOR}")
 set (CPACK_PACKAGE_VERSION_PATCH "${ORCA_VERSION_PATCH}")
-set (CPACK_PACKAGE_FILE_NAME "Snapmaker_Orca_Windows_Installer_V${Snapmaker_VERSION}")
+set (CPACK_PACKAGE_FILE_NAME "Snapmaker_Orca_Windows_Installer_V${NOKOFF_VERSION}")
 set (CPACK_PACKAGE_DESCRIPTION_SUMMARY "Snapmaker Orca is an open source slicer for FDM printers")
 set (CPACK_PACKAGE_HOMEPAGE_URL "https://github.com/Snapmaker/OrcaSlicer")
 set (CPACK_PACKAGE_INSTALL_DIRECTORY ${CPACK_PACKAGE_NAME})
@@ -1072,7 +1072,7 @@ set(CPACK_NSIS_UNINSTALL_NAME "Uninstall")
 # CPack-generated .nsi stays ASCII. Chinese uninstall confirm is a UTF-8 BOM
 # .nsh included after "Unicode true" so language switch (SimpChinese/English) works.
 set (CPACK_NSIS_DISPLAY_NAME "${CPACK_PACKAGE_NAME}")
-set (CPACK_NSIS_PACKAGE_NAME "${CPACK_PACKAGE_NAME} V${Snapmaker_VERSION}")
+set (CPACK_NSIS_PACKAGE_NAME "${CPACK_PACKAGE_NAME} V${NOKOFF_VERSION}")
 # Pre-fill the directory page with the existing install path on overwrite
 # (logic lives in cmake/nsis/SnapmakerDirPre.nsh, pulled in via MUI hook).
 file(TO_NATIVE_PATH "${CMAKE_SOURCE_DIR}/cmake/nsis/SnapmakerDirPre.nsh" _snapmaker_dirpre_nsh)

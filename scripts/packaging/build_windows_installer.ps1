@@ -48,7 +48,11 @@ foreach ($relative in @("$launcher.exe", "Snapmaker_Orca$architecture.dll", "res
 $sourceCommit = (& git -C $repository rev-parse HEAD).Trim()
 if ($LASTEXITCODE -ne 0) { throw "Cannot identify the source revision." }
 $sourceChanges = @(& git -C $repository status --porcelain)
+$versionInc = Get-Content -LiteralPath (Join-Path $repository "version.inc") -Raw
+$nokoffRelease = [regex]::Match($versionInc, 'set\(NOKOFF_RELEASE "(\d+)"\)').Groups[1].Value
+if (-not $nokoffRelease) { throw "version.inc has no NOKOFF_RELEASE." }
 @{
+    nokoffRelease = [int]$nokoffRelease
     sourceCommit = $sourceCommit
     sourceDirty = $sourceChanges.Count -ne 0
     packagedUtc = [DateTime]::UtcNow.ToString('o')
