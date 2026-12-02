@@ -795,6 +795,16 @@ bool Print::invalidate_state_by_config_options(const ConfigOptionResolver & /* n
             || opt_key == "enable_prime_tower"
             || opt_key == "prime_tower_width"
             || opt_key == "prime_tower_brim_width"
+            || opt_key == "prime_tower_solid_foundation"
+            || opt_key == "prime_tower_foundation_expansion"
+            || opt_key == "prime_tower_foundation_layers"
+            || opt_key == "prime_tower_taper"
+            || opt_key == "prime_tower_taper_base_offset"
+            || opt_key == "prime_tower_taper_ratio"
+            || opt_key == "prime_tower_taper_max_angle"
+            || opt_key == "prime_tower_taper_walls"
+            || opt_key == "prime_tower_taper_infill_density"
+            || opt_key == "prime_tower_structural_speed"
             || opt_key == "first_layer_print_sequence"
             || opt_key == "other_layers_print_sequence"
             || opt_key == "other_layers_print_sequence_nums" 
@@ -3234,7 +3244,7 @@ const WipeTowerData &Print::wipe_tower_data(size_t filaments_cnt) const
                 const_cast<Print *>(this)->m_wipe_tower_data.depth = wipe_volume * (filaments_cnt - 1) / (layer_height * width);
             }
         }
-        const_cast<Print *>(this)->m_wipe_tower_data.brim_width = m_config.prime_tower_brim_width;
+        const_cast<Print *>(this)->m_wipe_tower_data.brim_width = prime_tower_first_layer_brim_width(m_config);
         const_cast<Print *>(this)->m_wipe_tower_data.width      = width;
         if (m_config.wipe_tower_wall_type.value == wtwRib) {
             // A rib wall squares the tower up over the same footprint area, so the estimate has to

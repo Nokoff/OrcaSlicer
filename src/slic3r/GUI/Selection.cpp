@@ -1248,7 +1248,7 @@ void Selection::translate(const Vec3d &displacement, TransformationType transfor
                 const bool show_read_wipe_tower = plate_print != nullptr && plate_print->is_step_done(psWipeTower);
                 const DynamicPrintConfig &print_cfg = wxGetApp().preset_bundle->prints.get_edited_preset().config;
                 const ConfigOptionFloat *brim_opt = print_cfg.option<ConfigOptionFloat>("prime_tower_brim_width");
-                const double brim_width = brim_opt != nullptr ? brim_opt->value : 0.;
+                const double brim_width = brim_opt != nullptr ? prime_tower_first_layer_brim_width(print_cfg) : 0.;
                 // A sliced volume already includes its rib wall. Otherwise reserve the configured
                 // brim and the small safety margin needed by the unsliced tower preview.
                 const double margin = show_read_wipe_tower ? WIPE_TOWER_MARGIN : brim_width + 0.5;

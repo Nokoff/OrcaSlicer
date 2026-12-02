@@ -865,8 +865,19 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, co
     toggle_line("preheat_steps", have_ooze_prevention && (preheat_steps > 0));
 
     bool have_prime_tower = config->opt_bool("enable_prime_tower");
-    for (auto el : { "prime_tower_width", "prime_tower_brim_width"})
+    for (auto el : { "prime_tower_width", "prime_tower_brim_width", "prime_tower_solid_foundation", "prime_tower_taper"})
         toggle_line(el, have_prime_tower);
+    const bool have_taper = have_prime_tower && config->opt_bool("prime_tower_taper");
+    for (auto el : { "prime_tower_taper_base_offset", "prime_tower_taper_max_angle", "prime_tower_taper_walls",
+                     "prime_tower_taper_infill_density"})
+        toggle_line(el, have_taper);
+    toggle_line("prime_tower_structural_speed",
+                have_prime_tower && (config->opt_bool("prime_tower_solid_foundation") || config->opt_bool("prime_tower_taper")));
+    // The ratio only sizes the base when no explicit base offset is given.
+    toggle_line("prime_tower_taper_ratio", have_taper && config->opt_float("prime_tower_taper_base_offset") <= 0.);
+    const bool have_solid_foundation = have_prime_tower && config->opt_bool("prime_tower_solid_foundation");
+    for (auto el : { "prime_tower_foundation_expansion", "prime_tower_foundation_layers"})
+        toggle_line(el, have_solid_foundation);
 
     for (auto el : {"wall_filament", "sparse_infill_filament", "solid_infill_filament", "wipe_tower_filament"})
         toggle_line(el, !bSEMM);

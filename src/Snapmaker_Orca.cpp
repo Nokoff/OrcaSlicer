@@ -3222,7 +3222,7 @@ int CLI::run(int argc, char **argv)
 
         plate_obj_size_info.wipe_width = width_option->value;
 
-        float brim_width = brim_width_option->value;
+        float brim_width = float(prime_tower_first_layer_brim_width(print_config));
 
         float wipe_volume = volume_option->value;
 
@@ -4344,7 +4344,7 @@ int CLI::run(int argc, char **argv)
                             float margin = 15.f, wp_brim_width = 0.f;
                             ConfigOption *wipe_tower_brim_width_opt = m_print_config.option("prime_tower_brim_width");
                             if (wipe_tower_brim_width_opt ) {
-                                wp_brim_width = wipe_tower_brim_width_opt->getFloat();
+                                wp_brim_width = float(prime_tower_first_layer_brim_width(m_print_config));
                                 BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format("arrange wipe_tower: wp_brim_width %1%")%wp_brim_width;
                             }
 

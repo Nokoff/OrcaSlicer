@@ -32,6 +32,50 @@ TEST_CASE("Project schema registry handles versions", "[Config][FlowVariant]")
     REQUIRE(ProjectSchemaRegistry::is_newer(config));
 }
 
+TEST_CASE("Prime tower solid foundation footprint", "[Config][WipeTower]")
+{
+    DynamicPrintConfig config = DynamicPrintConfig::full_print_config();
+    config.set_key_value("prime_tower_brim_width", new ConfigOptionFloat(3.));
+    config.set_key_value("prime_tower_foundation_expansion", new ConfigOptionFloat(10.));
+
+    SECTION("defaults keep the existing brim footprint") {
+        REQUIRE_FALSE(config.opt_bool("prime_tower_solid_foundation"));
+        REQUIRE(config.opt_int("prime_tower_foundation_layers") == 1);
+        REQUIRE(prime_tower_first_layer_brim_width(config) == 3.);
+    }
+    SECTION("an enabled foundation reserves its expansion") {
+        config.set_key_value("prime_tower_solid_foundation", new ConfigOptionBool(true));
+        REQUIRE(prime_tower_first_layer_brim_width(config) == 10.);
+    }
+    SECTION("a wider brim still wins over the foundation") {
+        config.set_key_value("prime_tower_solid_foundation", new ConfigOptionBool(true));
+        config.set_key_value("prime_tower_brim_width", new ConfigOptionFloat(15.));
+        REQUIRE(prime_tower_first_layer_brim_width(config) == 15.);
+    }
+    SECTION("a tapered shell adds its base offset under the brim or foundation") {
+        config.set_key_value("prime_tower_taper", new ConfigOptionBool(true));
+        config.set_key_value("prime_tower_taper_base_offset", new ConfigOptionFloat(15.));
+        REQUIRE(prime_tower_first_layer_brim_width(config) == 18.);
+        config.set_key_value("prime_tower_solid_foundation", new ConfigOptionBool(true));
+        REQUIRE(prime_tower_first_layer_brim_width(config) == 25.);
+    }
+    SECTION("a zero base offset sizes the taper from the width ratio") {
+        config.set_key_value("prime_tower_taper", new ConfigOptionBool(true));
+        config.set_key_value("prime_tower_taper_base_offset", new ConfigOptionFloat(0.));
+        config.set_key_value("prime_tower_width", new ConfigOptionFloat(30.));
+        config.set_key_value("prime_tower_taper_ratio", new ConfigOptionFloat(2.));
+        REQUIRE(prime_tower_taper_base_offset(config) == 15.);
+        REQUIRE(prime_tower_first_layer_brim_width(config) == 18.);
+        config.set_key_value("prime_tower_taper", new ConfigOptionBool(false));
+        REQUIRE(prime_tower_taper_base_offset(config) == 0.);
+    }
+    SECTION("a config without the foundation keys falls back to the brim") {
+        DynamicPrintConfig partial;
+        partial.set_key_value("prime_tower_brim_width", new ConfigOptionFloat(4.));
+        REQUIRE(prime_tower_first_layer_brim_width(partial) == 4.);
+    }
+}
+
 SCENARIO("Generic config validation performs as expected.", "[Config]") {
     GIVEN("A config generated from default options") {
         Slic3r::DynamicPrintConfig config = Slic3r::DynamicPrintConfig::full_print_config();
