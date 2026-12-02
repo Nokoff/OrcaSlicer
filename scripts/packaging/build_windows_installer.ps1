@@ -23,12 +23,15 @@ New-Item -ItemType Directory -Path $payload | Out-Null
 & cmake --install $build --config $Configuration --prefix $payload
 if ($LASTEXITCODE -ne 0) { throw "CMake installation into the payload failed." }
 
+& python -B (Join-Path $repository "scripts\packaging\check_my_files_nav.py")
+if ($LASTEXITCODE -ne 0) { throw "The My Files sidebar entry is incomplete; see the messages above." }
+
 # CPack's default install rules read the source resources, which may contain the
 # legacy web bundle. Stage the pinned CLI and its matching web bundle here instead.
 & python -B (Join-Path $repository "scripts\packaging\stage_connect_bundle.py") `
     --lock (Join-Path $repository ".github\connect-bundle.lock.json") `
     --platform windows-x64 --resources-dir (Join-Path $payload "resources") `
-    --cache-dir (Join-Path $build "connect-bundle-cache") --printer-select-fix
+    --cache-dir (Join-Path $build "connect-bundle-cache") --printer-select-fix --my-files-nav
 if ($LASTEXITCODE -ne 0) { throw "Connection runtime staging failed." }
 $architecture = ""
 $cache = Get-Content -LiteralPath (Join-Path $build "CMakeCache.txt")
@@ -54,6 +57,7 @@ $sourceChanges = @(& git -C $repository status --porcelain)
     appSha256 = (Get-FileHash -LiteralPath (Join-Path $payload "Snapmaker_Orca$architecture.dll")).Hash.ToLower()
     colourMatchPatch = $false
     printerSelectPatch = $true
+    myFilesNavPatch = $true
 } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $payload "local-build-info.json") -Encoding utf8
 
 $output = Join-Path $build "installer"

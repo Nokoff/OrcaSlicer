@@ -100,15 +100,9 @@ WebViewPanel::WebViewPanel(wxWindow *parent)
     }
     SetSizer(topsizer);
 
+    // My Files is an entry in the home page's own side navigation (see
+    // scripts/packaging/patch_connect_my_files_nav.py and install_my_files_overlay()).
     topsizer->Add(m_browser, wxSizerFlags().Expand().Proportion(1));
-
-    // Keep library navigation below the gateway-owned Recent Files view.
-    m_button_my_files = new wxButton(this, wxID_ANY, _L("My Files"));
-    topsizer->Add(m_button_my_files, 0, wxALL, 5);
-    m_button_my_files->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
-        wxString url = m_browser->GetCurrentURL().StartsWith(make_my_files_url()) ? make_home_url() : make_my_files_url();
-        load_url(url);
-    });
 
     // Log backend information
     /* m_browser->GetUserAgent() may lead crash
@@ -492,6 +486,56 @@ wxString WebViewPanel::make_my_files_url() const
            "?lang=" + wxGetApp().current_language_code_safe();
 }
 
+void WebViewPanel::install_my_files_overlay()
+{
+    // The home page's sidebar calls these when My Files is selected or left. The
+    // page comes from the Control gateway, a different origin from Orca's page
+    // server, so the My Files frame and this page talk through postMessage only.
+    const std::string src = nlohmann::json(std::string(make_my_files_url().ToUTF8().data())).dump();
+    const std::string script = R"JS((function () {
+  if (window.orcaShowMyFiles) return;
+  var src = )JS" + src + R"JS(;
+  var origin = new URL(src).origin;
+  function frame(create) {
+    var f = document.getElementById('orca-my-files-frame');
+    if (f || !create) return f;
+    f = document.createElement('iframe');
+    f.id = 'orca-my-files-frame';
+    f.title = 'My Files';
+    f.src = src;
+    // The sidebar is 262 px wide and spans the full page height.
+    f.style.cssText = 'position:fixed;left:262px;top:0;width:calc(100% - 262px);height:100%;border:0;z-index:1000;display:none;' +
+      'background:' + (/dark/i.test(navigator.userAgent) ? '#242428' : '#fff');
+    document.body.appendChild(f);
+    return f;
+  }
+  window.orcaShowMyFiles = function () {
+    var f = frame(false);
+    if (f) {
+      // Already loaded: refresh, since files may have changed while it was hidden.
+      f.contentWindow.postMessage({ orcaMyFilesShown: true }, origin);
+    } else {
+      f = frame(true);
+    }
+    f.style.display = 'block';
+  };
+  window.orcaHideMyFiles = function () {
+    var f = frame(false);
+    if (f) f.style.display = 'none';
+  };
+  window.dispatchMyFilesMessage = function (message) {
+    var f = frame(false);
+    if (f) f.contentWindow.postMessage({ orcaMyFiles: message }, origin);
+  };
+  window.addEventListener('message', function (e) {
+    var f = frame(false);
+    if (!f || e.source !== f.contentWindow || e.origin !== origin || !e.data || typeof e.data.orcaMyFilesRequest !== 'string') return;
+    window.wx && window.wx.postMessage(e.data.orcaMyFilesRequest);
+  });
+})();)JS";
+    RunScript(wxString::FromUTF8(script));
+}
+
 void WebViewPanel::SendDesignStaffpick(bool on)
 {
     // if (on) {
@@ -647,8 +691,6 @@ void WebViewPanel::OnNavigationRequest(wxWebViewEvent& evt)
     */
 void WebViewPanel::OnNavigationComplete(wxWebViewEvent& evt)
 {
-    if (evt.GetURL() == m_browser->GetCurrentURL())
-        m_button_my_files->SetLabel(evt.GetURL().StartsWith(make_my_files_url()) ? _L("Recent files") : _L("My Files"));
     Layout();
     BOOST_LOG_TRIVIAL(trace) << __FUNCTION__ << ": " << evt.GetTarget().ToUTF8().data();
     if (wxGetApp().get_mode() == comDevelop)
@@ -667,6 +709,8 @@ void WebViewPanel::OnDocumentLoaded(wxWebViewEvent& evt)
     if (evt.GetURL() == m_browser->GetCurrentURL())
     {
         BOOST_LOG_TRIVIAL(warning) << "[FLUTTER_FLOW] [webview] [navigation_loaded] view=home url=" << evt.GetURL().ToUTF8().data();
+        if (wxGetApp().is_gateway_url(evt.GetURL()))
+            install_my_files_overlay();
         if (wxGetApp().get_mode() == comDevelop)
             wxLogMessage("%s", "Document loaded; url='" + evt.GetURL() + "'");
     }

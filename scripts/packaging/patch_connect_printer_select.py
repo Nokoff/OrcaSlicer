@@ -8,7 +8,7 @@ list. That printer is never loaded, so its filaments are not mapped, yet the
 fallback so the dropdown keeps its "Select Printer" placeholder until the user
 chooses a printer, which then connects and loads it as usual.
 
-Only known bundles are patched; unknown builds are rejected before any write.
+Each fallback must be found exactly once, otherwise nothing is written.
 New content gets new URLs, including the bootstrap, so immutable HTTP caches
 cannot serve the old script. This does not alter the signed Control executable.
 """
@@ -22,16 +22,16 @@ import re
 from pathlib import Path
 
 
-# sha256 of main.dart.js -> list of (original, replacement), each expected exactly once.
-SUPPORTED = {
-    # snapmaker_control v1.10.0 (web 1.10.0+20261116160427)
-    "ce43ba92ca43a629850829cc26eb2b9e6559168d5de0e255f1139729452fbfc1": [
-        # Initial load after reading the device list.
-        ("if(n.Q==null&&J.ic(i))n.Q=J.kq(i).a\n", "\n"),
-        # Device list refresh while the dialog is open.
-        ("if(p.Q==null&&p.z.length!==0)p.Q=B.b.gP(p.z).a}", "}"),
-    ],
-}
+# Minified names change with every Control build, so each fallback is located by
+# its shape and must match exactly once. Seen in v1.10.0 and v1.10.5.
+REPLACEMENTS = [
+    # Initial load after reading the device list:
+    #   if(n.Q==null&&J.ic(i))n.Q=J.kq(i).a
+    (r"if\((\w)\.(\w+)==null&&J\.\w+\((\w)\)\)\1\.\2=J\.\w+\(\3\)\.a\n", "\n"),
+    # Device list refresh while the dialog is open:
+    #   if(p.Q==null&&p.z.length!==0)p.Q=B.b.gP(p.z).a}
+    (r"if\((\w)\.(\w+)==null&&\1\.(\w+)\.length!==0\)\1\.\2=B\.b\.\w+\(\1\.\3\)\.a\}", "}"),
+]
 MANIFEST = "orca-printer-select-patch.json"
 
 
@@ -40,14 +40,11 @@ def digest(data: bytes) -> str:
 
 
 def patch_bundle(data: bytes) -> bytes:
-    replacements = SUPPORTED.get(digest(data))
-    if replacements is None:
-        raise RuntimeError("Unsupported Control web bundle; review the printer selection before applying this patch")
     text = data.decode("utf-8")
-    for original, replacement in replacements:
-        if text.count(original) != 1:
-            raise RuntimeError("Unexpected printer selection layout")
-        text = text.replace(original, replacement)
+    for pattern, replacement in REPLACEMENTS:
+        text, count = re.subn(pattern, lambda _: replacement, text)
+        if count != 1:
+            raise RuntimeError("Unsupported Control web bundle: unexpected printer selection layout")
     return text.encode("utf-8")
 
 

@@ -112,9 +112,9 @@ public:
 private:
     wxString make_home_url() const;
     wxString make_my_files_url() const;
+    void     install_my_files_overlay();
 
     wxWebView* m_browser;
-    wxButton*  m_button_my_files;
     wxBoxSizer *bSizer_toolbar;
     wxButton *  m_button_back;
     wxButton *  m_button_forward;

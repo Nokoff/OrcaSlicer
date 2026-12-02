@@ -81,7 +81,9 @@ cd %WP%
 mkdir %build_dir%
 cd %build_dir%
 
-python ..\scripts\packaging\stage_connect_bundle.py --lock ..\.github\connect-bundle.lock.json --platform windows-x64 --resources-dir ..\resources
+python ..\scripts\packaging\check_my_files_nav.py
+if errorlevel 1 exit /b 1
+python ..\scripts\packaging\stage_connect_bundle.py --lock ..\.github\connect-bundle.lock.json --platform windows-x64 --resources-dir ..\resources --my-files-nav
 if errorlevel 1 exit /b 1
 
 echo on

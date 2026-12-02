@@ -1,0 +1,4 @@
+#!/bin/sh
+# Stop a merge (e.g. from upstream Snapmaker) that drops the home sidebar's
+# My Files entry, or that brings a Control release the patch can't handle.
+exec python -I scripts/packaging/check_my_files_nav.py --bundle
