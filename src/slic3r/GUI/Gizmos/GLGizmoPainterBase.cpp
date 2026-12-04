@@ -173,8 +173,11 @@ void GLGizmoPainterBase::paint_polygon(const std::vector<Vec2d>& points)
     bool changed = false;
     wxBusyCursor busy;
     for (size_t mesh = 0; mesh < transforms.size(); ++mesh) {
+        // Multiply the raw 4x4 matrices: Transform3d is affine, and composing the
+        // perspective projection as one drops its last row, so w stayed 1 and
+        // nothing ever projected inside the outline in a perspective view.
         const Eigen::Matrix4d projection =
-            (camera.get_projection_matrix() * camera.get_view_matrix() * transforms[mesh]).matrix();
+            camera.get_projection_matrix().matrix() * camera.get_view_matrix().matrix() * transforms[mesh].matrix();
         const auto project = [&](const Vec3f& point, Vec2d& pixel) {
             const Eigen::Vector4d clip = projection * point.cast<double>().homogeneous();
             if (clip.w() <= 0. || std::abs(clip.z()) > clip.w())
