@@ -41,7 +41,11 @@ def wiring_problems() -> list[str]:
     show = re.search(r"window\.(\w+)\(\)", nav.SHOW).group(1)
     hide = re.search(r"window\.(\w+)\(\)", nav.HIDE).group(1)
     view = read("src/slic3r/GUI/WebViewDialog.cpp")
-    need("install_my_files_overlay();" in view and "is_gateway_url(evt.GetURL())" in view,
+    # The overlay runs as a user script at the start of every page, so it does not
+    # depend on load events; OnDocumentLoaded installs it again as a fallback.
+    need("AddUserScript(make_my_files_overlay_script())" in view,
+         "WebViewDialog.cpp: the My Files overlay is no longer added as a user script")
+    need("install_my_files_overlay();" in view and "is_gateway_url(m_browser->GetCurrentURL())" in view,
          "WebViewDialog.cpp: OnDocumentLoaded no longer calls install_my_files_overlay() for gateway pages")
     for name in (show, hide, "dispatchMyFilesMessage", "orcaMyFilesRequest", "orcaMyFilesShown"):
         need(f"{name}" in view, f"WebViewDialog.cpp: the injected overlay script no longer defines {name}")
