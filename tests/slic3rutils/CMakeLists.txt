@@ -9,6 +9,7 @@ add_executable(${_TEST_NAME}_tests
     ${_TEST_NAME}_tests_main.cpp
     SnapLogClient_test.cpp
     PartPlate_test.cpp
+    LargeMeshLoad_test.cpp
     ProjectPaths_test.cpp
     ../../src/app_common/SentryWrapper.cpp
     ../../src/app_common/bury_point.cpp
