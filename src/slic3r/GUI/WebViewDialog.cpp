@@ -102,6 +102,9 @@ WebViewPanel::WebViewPanel(wxWindow *parent)
 
     // My Files is an entry in the home page's own side navigation (see
     // scripts/packaging/patch_connect_my_files_nav.py and install_my_files_overlay()).
+    // The web view runs this script as each page starts, so the entry works however
+    // the page's load events arrive.
+    m_browser->AddUserScript(make_my_files_overlay_script());
     topsizer->Add(m_browser, wxSizerFlags().Expand().Proportion(1));
 
     // Log backend information
@@ -486,14 +489,16 @@ wxString WebViewPanel::make_my_files_url() const
            "?lang=" + wxGetApp().current_language_code_safe();
 }
 
-void WebViewPanel::install_my_files_overlay()
+wxString WebViewPanel::make_my_files_overlay_script() const
 {
     // The home page's sidebar calls these when My Files is selected or left. The
     // page comes from the Control gateway, a different origin from Orca's page
     // server, so the My Files frame and this page talk through postMessage only.
+    // The script also runs at the start of every page in this view, including the
+    // My Files frame itself, so it only acts in the gateway's top-level pages.
     const std::string src = nlohmann::json(std::string(make_my_files_url().ToUTF8().data())).dump();
     const std::string script = R"JS((function () {
-  if (window.orcaShowMyFiles) return;
+  if (window.top !== window || window.orcaShowMyFiles || location.pathname.indexOf('/web/flutter_web/') !== 0) return;
   var src = )JS" + src + R"JS(;
   var origin = new URL(src).origin;
   function frame(create) {
@@ -533,7 +538,15 @@ void WebViewPanel::install_my_files_overlay()
     window.wx && window.wx.postMessage(e.data.orcaMyFilesRequest);
   });
 })();)JS";
-    RunScript(wxString::FromUTF8(script));
+    return wxString::FromUTF8(script);
+}
+
+void WebViewPanel::install_my_files_overlay()
+{
+    // The user script added in the constructor normally installs it already; the
+    // script returns at once when it has.
+    BOOST_LOG_TRIVIAL(info) << "My Files: installing the home page overlay";
+    RunScript(make_my_files_overlay_script());
 }
 
 void WebViewPanel::SendDesignStaffpick(bool on)
@@ -706,11 +719,13 @@ void WebViewPanel::OnDocumentLoaded(wxWebViewEvent& evt)
 {
     BOOST_LOG_TRIVIAL(trace) << __FUNCTION__ << ": " << evt.GetTarget().ToUTF8().data();
     // Only notify if the document is the main frame, not a subframe
+    // A fallback for the user script: it does not depend on this event's URL
+    // matching the current one, which it did not always do.
+    if (wxGetApp().is_gateway_url(m_browser->GetCurrentURL()))
+        install_my_files_overlay();
     if (evt.GetURL() == m_browser->GetCurrentURL())
     {
         BOOST_LOG_TRIVIAL(warning) << "[FLUTTER_FLOW] [webview] [navigation_loaded] view=home url=" << evt.GetURL().ToUTF8().data();
-        if (wxGetApp().is_gateway_url(evt.GetURL()))
-            install_my_files_overlay();
         if (wxGetApp().get_mode() == comDevelop)
             wxLogMessage("%s", "Document loaded; url='" + evt.GetURL() + "'");
     }

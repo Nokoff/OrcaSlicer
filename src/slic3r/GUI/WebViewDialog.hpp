@@ -112,6 +112,7 @@ public:
 private:
     wxString make_home_url() const;
     wxString make_my_files_url() const;
+    wxString make_my_files_overlay_script() const;
     void     install_my_files_overlay();
 
     wxWebView* m_browser;
