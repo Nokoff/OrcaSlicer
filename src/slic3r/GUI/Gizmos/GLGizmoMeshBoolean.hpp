@@ -164,6 +164,14 @@ private:
         PreviewAnnotations annotations;
         int source_filament = 1;
         int new_face_filament = 0;
+        // Inputs held until the worker starts. Only one Boolean runs at a time and a
+        // cancelled one cannot be interrupted, so a new request waits for it to end.
+        bool started = false;
+        TriangleMesh source_input;
+        // Usually one cutter; a brush stroke that crosses itself gives several,
+        // subtracted in turn.
+        std::vector<TriangleMesh> tool_inputs;
+        std::string operation;
     };
 
     bool m_enable{ false };
@@ -202,15 +210,19 @@ private:
     Eigen::Matrix4d m_polygon_view_projection = Eigen::Matrix4d::Identity();
     std::array<int, 4> m_polygon_viewport{};
     int m_polygon_instance_idx = -1;
+    // Left button held after a click that placed a corner. The small drag most
+    // clicks carry would otherwise rotate the camera, which clears the outline.
+    bool m_polygon_press_active = false;
+    Vec2d m_polygon_press_position = Vec2d::Zero();
     Transform3d m_polygon_instance_transform = Transform3d::Identity();
     double m_cube_side = 10.0;
 
     bool click_cutter() const;
-    void finish_polygon();
+    void finish_polygon(bool apply_on_completion);
     TriangleMesh make_polygon_cutter_mesh() const;
     void initialize_cutter_position();
     TriangleMesh make_primitive_cutter_mesh() const;
-    TriangleMesh make_brush_cutter_mesh() const;
+    std::vector<TriangleMesh> make_brush_cutter_meshes() const;
     void update_cutter_preview();
     void render_cutter_preview();
     void render_brush_cursor();
@@ -219,6 +231,8 @@ private:
                         std::vector<PreviewFacetData> surfaces);
     bool poll_preview_work();
     void cancel_preview_work();
+    // Starts the worker for work unless another one is still running; returns false only if no thread could be created.
+    bool start_preview_work(const std::shared_ptr<PreviewWork>& work);
     bool preview_is_current() const;
     void apply_preview();
     void clear_preview();

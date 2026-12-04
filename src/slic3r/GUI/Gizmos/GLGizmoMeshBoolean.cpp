@@ -3,6 +3,7 @@
 #include "slic3r/GUI/ImGuiWrapper.hpp"
 #include "slic3r/GUI/GUI.hpp"
 #include "slic3r/GUI/GUI_App.hpp"
+#include "libslic3r/BrushStroke.hpp"
 #include "libslic3r/MeshBoolean.hpp"
 #include "libslic3r/Triangulation.hpp"
 #include "slic3r/GUI/GUI_ObjectList.hpp"
@@ -26,7 +27,6 @@ namespace Slic3r {
 namespace GUI {
 
 static const std::string warning_text = _u8L("Unable to perform boolean operation on selected parts");
-static const std::string preview_busy_text = _u8L("A cancelled Boolean preview is still finishing. Try again in a moment.");
 static std::atomic<bool> boolean_preview_worker_active{ false };
 
 GLGizmoMeshBoolean::GLGizmoMeshBoolean(GLCanvas3D& parent, const std::string& icon_filename, unsigned int sprite_id)
@@ -126,6 +126,15 @@ bool GLGizmoMeshBoolean::gizmo_event(SLAGizmoEventType action, const Vec2d& mous
             }
         }
 
+        if (polygon_mode && closest_hit_mesh_id < 0) {
+            auto source = std::find(mo->volumes.begin(), mo->volumes.end(), m_src.mv);
+            if (source == mo->volumes.end() || !(*source)->is_model_part())
+                source = std::find_if(mo->volumes.begin(), mo->volumes.end(),
+                    [](const ModelVolume* volume) { return volume->is_model_part(); });
+            if (source != mo->volumes.end())
+                closest_hit_mesh_id = int(source - mo->volumes.begin());
+        }
+
         if (closest_hit_mesh_id < 0)
             return true;
 
@@ -199,6 +208,30 @@ bool GLGizmoMeshBoolean::on_mouse(const wxMouseEvent &mouse_event)
     bool control_down           = mouse_event.CmdDown();
     bool grabber_contains_mouse = (get_hover_id() != -1);
     const bool brush_mode = m_state == On && m_operation_mode == MeshBooleanOperation::Difference && m_cutter_kind == CutterKind::Brush;
+    const bool polygon_mode = m_state == On && m_operation_mode == MeshBooleanOperation::Difference && m_cutter_kind == CutterKind::Polygon;
+    if (polygon_mode && m_polygon_press_active) {
+        if (mouse_event.Dragging() && mouse_event.LeftIsDown()) {
+            // Mouse jitter during a click must not move the camera: any view change
+            // clears the outline, so long outlines rarely survived past a few corners.
+            if ((mouse_pos - m_polygon_press_position).squaredNorm() <= 64.0)
+                return true;
+            // A real drag from the first corner is a camera rotation, as before the
+            // outline was started. Later corners stay put rather than lose the outline.
+            if (m_polygon_points.size() == 1) {
+                m_polygon_press_active = false;
+                m_polygon_points.clear();
+                m_parent.set_as_dirty();
+                return false;
+            }
+            return true;
+        }
+        if (mouse_event.LeftUp()) {
+            m_polygon_press_active = false;
+            return true;
+        }
+        if (!mouse_event.LeftIsDown())
+            m_polygon_press_active = false;
+    }
     if (m_cutter_kind == CutterKind::Polygon && !m_polygon_points.empty()) {
         if (mouse_event.RightDown() && !control_down) {
             m_polygon_points.clear();
@@ -207,7 +240,7 @@ bool GLGizmoMeshBoolean::on_mouse(const wxMouseEvent &mouse_event)
         }
         if (mouse_event.LeftDClick() && !control_down) {
             gizmo_event(SLAGizmoEventType::LeftDown, mouse_pos, false, false, false);
-            finish_polygon();
+            finish_polygon(true);
             return true;
         }
         if (mouse_event.Moving())
@@ -226,11 +259,17 @@ bool GLGizmoMeshBoolean::on_mouse(const wxMouseEvent &mouse_event)
         return true;
     }
     if (mouse_event.LeftDown()) {
-        if ((!control_down || grabber_contains_mouse) &&            
-            gizmo_event(SLAGizmoEventType::LeftDown, mouse_pos, mouse_event.ShiftDown(), mouse_event.AltDown(), false))
+        const size_t corners = m_polygon_points.size();
+        if ((!control_down || grabber_contains_mouse) &&
+            gizmo_event(SLAGizmoEventType::LeftDown, mouse_pos, mouse_event.ShiftDown(), mouse_event.AltDown(), false)) {
             // the gizmo got the event and took some action, there is no need
             // to do anything more
+            if (polygon_mode && !m_polygon_points.empty() && m_polygon_points.size() >= corners) {
+                m_polygon_press_active = true;
+                m_polygon_press_position = mouse_pos;
+            }
             return true;
+        }
     }
 
     return false;
@@ -546,8 +585,11 @@ void GLGizmoMeshBoolean::on_render_input_window(float x, float y, float bottom_l
             ImGui::PopStyleColor(5);
         }
     } else if (m_cutter_kind == CutterKind::Polygon) {
-        m_imgui->text(_L("Click the model, then click corners around the area to cut through."));
-        m_imgui->text(_L("Double-click to preview. Esc or right-click clears the outline."));
+        m_imgui->text(_L("Click corners around the area to cut through. You can start outside the model."));
+        m_imgui->text(_L("Double-click the last corner to apply. Esc or right-click clears the outline."));
+        m_imgui->text(_L("Set up the view first: zooming, panning or rotating clears the outline."));
+        if (!m_polygon_points.empty())
+            m_imgui->text(wxString::Format(_L("Corners: %d"), int(m_polygon_points.size())));
         if (!m_polygon_points.empty()) {
             const Camera& camera = wxGetApp().plater()->get_camera();
             if (m_polygon_viewport != camera.get_viewport() ||
@@ -692,7 +734,7 @@ void GLGizmoMeshBoolean::on_render_input_window(float x, float y, float bottom_l
     }
 
     if (m_preview_work) {
-        m_imgui->text(_L("Computing exact geometry preview…"));
+        m_imgui->text(m_preview_work->apply_on_completion ? _L("Computing mesh cut…") : _L("Computing exact geometry preview…"));
         if (operate_button(_L("Cancel") + "##cancel_boolean_work", true))
             cancel_preview_work();
     } else if (m_preview) {
@@ -717,7 +759,7 @@ void GLGizmoMeshBoolean::on_render_input_window(float x, float y, float bottom_l
         m_imgui->text(_L("Paint a stroke on the model to create a cut preview."));
     } else if (m_operation_mode == MeshBooleanOperation::Difference && m_cutter_kind == CutterKind::Polygon) {
         if (operate_button(_L("Preview polygon"), m_polygon_points.size() >= 3))
-            finish_polygon();
+            finish_polygon(false);
     } else if (m_operation_mode == MeshBooleanOperation::Difference) {
         if (click_cutter())
             m_imgui->text(_L("Click the model to remove material inside the cutter. Use Undo to restore it."));
@@ -762,15 +804,22 @@ bool GLGizmoMeshBoolean::create_preview(const std::string& operation, bool delet
     TriangleMesh source_mesh = m_src.mv->mesh();
     // Boolean inputs and the generated result use model-object coordinates.
     source_mesh.transform(m_src.trafo, true);
-    TriangleMesh tool_mesh = primitive_cutter ? make_primitive_cutter_mesh() : m_tool.mv->mesh();
-    if (tool_mesh.empty()) {
+    std::vector<TriangleMesh> tool_meshes;
+    if (primitive_cutter && m_cutter_kind == CutterKind::Brush) {
+        tool_meshes = make_brush_cutter_meshes();
+    } else {
+        TriangleMesh tool_mesh = primitive_cutter ? make_primitive_cutter_mesh() : m_tool.mv->mesh();
+        if (!tool_mesh.empty())
+            tool_meshes.push_back(std::move(tool_mesh));
+    }
+    if (tool_meshes.empty()) {
         if (primitive_cutter && m_cutter_kind == CutterKind::Polygon)
             wxGetApp().notification_manager()->push_plater_warning_notification(
                 _u8L("Draw a polygon with at least three corners and no crossing edges."));
         return false;
     }
     if (!primitive_cutter)
-        tool_mesh.transform(m_tool.trafo, true);
+        tool_meshes.front().transform(m_tool.trafo, true);
 
     Preview preview;
     preview.operation = m_operation_mode;
@@ -806,21 +855,43 @@ bool GLGizmoMeshBoolean::create_preview(const std::string& operation, bool delet
     }
     work->source_filament = m_src.mv->config.has("extruder") ? m_src.mv->config.extruder() : 1;
     work->new_face_filament = m_new_face_filament;
-    bool expected_inactive = false;
-    if (!boolean_preview_worker_active.compare_exchange_strong(expected_inactive, true, std::memory_order_acq_rel)) {
-        wxGetApp().notification_manager()->push_plater_warning_notification(preview_busy_text);
+    work->source_input = std::move(source_mesh);
+    work->tool_inputs = std::move(tool_meshes);
+    work->operation = operation;
+    // Shows as in progress straight away; if a cancelled worker is still running,
+    // poll_preview_work() starts this one when it ends.
+    m_preview_work = work;
+    if (!start_preview_work(work)) {
+        m_preview_work.reset();
+        wxGetApp().notification_manager()->push_plater_warning_notification(warning_text);
         return false;
     }
-    m_preview_work = work;
+    m_parent.set_as_dirty();
+    m_parent.request_extra_frame();
+    return true;
+}
+
+bool GLGizmoMeshBoolean::start_preview_work(const std::shared_ptr<PreviewWork>& work)
+{
+    if (work->started)
+        return true;
+    bool expected_inactive = false;
+    if (!boolean_preview_worker_active.compare_exchange_strong(expected_inactive, true, std::memory_order_acq_rel))
+        return true;
+    work->started = true;
     try {
-        std::thread([work, source_mesh = std::move(source_mesh), tool_mesh = std::move(tool_mesh), operation]() mutable {
+        std::thread([work, source_mesh = std::move(work->source_input), tool_meshes = std::move(work->tool_inputs),
+                     operation = work->operation]() mutable {
             struct WorkerActiveReset {
                 ~WorkerActiveReset() { boolean_preview_worker_active.store(false, std::memory_order_release); }
             } reset_active;
             Slic3r::MeshBoolean::mcut::BooleanResult result;
             bool success = false;
             try {
-                success = Slic3r::MeshBoolean::mcut::make_boolean(source_mesh, tool_mesh, result, operation);
+                success = !work->cancelled.load(std::memory_order_acquire) &&
+                          (tool_meshes.size() == 1 ?
+                               Slic3r::MeshBoolean::mcut::make_boolean(source_mesh, tool_meshes.front(), result, operation) :
+                               operation == "A_NOT_B" && subtract_brush_cutters(source_mesh, tool_meshes, result));
                 success = success && result.source_faces.size() == result.mesh.its.indices.size() &&
                           result.source_face_ids.size() == result.mesh.its.indices.size();
                 if (success && !result.mesh.empty() && !work->cancelled.load(std::memory_order_acquire)) {
@@ -894,13 +965,9 @@ bool GLGizmoMeshBoolean::create_preview(const std::string& operation, bool delet
             work->done = true;
         }).detach();
     } catch (...) {
-        m_preview_work.reset();
         boolean_preview_worker_active.store(false, std::memory_order_release);
-        wxGetApp().notification_manager()->push_plater_warning_notification(warning_text);
         return false;
     }
-    m_parent.set_as_dirty();
-    m_parent.request_extra_frame();
     return true;
 }
 
@@ -909,6 +976,17 @@ bool GLGizmoMeshBoolean::poll_preview_work()
     std::shared_ptr<PreviewWork> work = m_preview_work;
     if (!work)
         return false;
+
+    if (!work->started) {
+        if (!start_preview_work(work)) {
+            m_preview_work.reset();
+            wxGetApp().notification_manager()->push_plater_warning_notification(warning_text);
+            m_parent.set_as_dirty();
+            return false;
+        }
+        m_parent.request_extra_frame();
+        return false;
+    }
 
     bool done = false;
     {
@@ -999,12 +1077,12 @@ void GLGizmoMeshBoolean::finish_preview(Preview preview, TriangleMesh result_mes
     m_parent.request_extra_frame();
 }
 
-void GLGizmoMeshBoolean::finish_polygon()
+void GLGizmoMeshBoolean::finish_polygon(bool apply_on_completion)
 {
     if (m_polygon_points.size() < 3)
         return;
     ++m_cutter_revision;
-    if (create_preview("A_NOT_B", false))
+    if (create_preview("A_NOT_B", false, apply_on_completion))
         m_polygon_points.clear();
     m_parent.set_as_dirty();
 }
@@ -1115,8 +1193,13 @@ TriangleMesh GLGizmoMeshBoolean::make_primitive_cutter_mesh() const
         break;
     case CutterKind::Mesh:
         return mesh;
-    case CutterKind::Brush:
-        return make_brush_cutter_mesh();
+    case CutterKind::Brush: {
+        // One mesh for display; the Boolean uses the pieces one by one.
+        indexed_triangle_set merged;
+        for (const TriangleMesh& piece : make_brush_cutter_meshes())
+            its_merge(merged, piece.its);
+        return TriangleMesh(std::move(merged));
+    }
     case CutterKind::Polygon:
         return make_polygon_cutter_mesh();
     }
@@ -1140,76 +1223,10 @@ TriangleMesh GLGizmoMeshBoolean::make_primitive_cutter_mesh() const
     return mesh;
 }
 
-TriangleMesh GLGizmoMeshBoolean::make_brush_cutter_mesh() const
+std::vector<TriangleMesh> GLGizmoMeshBoolean::make_brush_cutter_meshes() const
 {
-    if (m_brush_stroke_points.empty() || !(m_brush_radius > 0.0))
-        return TriangleMesh();
-
-    // A single click makes a rounded scoop. A drag creates one closed tube
-    // along the stroke, so the Boolean sees one watertight cutter instead of
-    // many intersecting spheres.
-    if (m_brush_stroke_points.size() == 1) {
-        TriangleMesh sphere = make_sphere(m_brush_radius, PI / 24.0);
-        sphere.translate(m_brush_stroke_points.front().cast<float>());
-        return sphere;
-    }
-
-    std::vector<Vec3d> path;
-    path.emplace_back(m_brush_stroke_points.front());
-    const double sample_step = std::max(0.5, m_brush_radius * 0.45);
-    for (size_t i = 1; i < m_brush_stroke_points.size(); ++i) {
-        const Vec3d delta = m_brush_stroke_points[i] - m_brush_stroke_points[i - 1];
-        const double length = delta.norm();
-        const int steps = std::max(1, int(std::ceil(length / sample_step)));
-        for (int step = 1; step <= steps; ++step)
-            path.emplace_back(m_brush_stroke_points[i - 1] + delta * (double(step) / steps));
-    }
-
-    constexpr int ring_segments = 16;
-    indexed_triangle_set its;
-    its.vertices.reserve(path.size() * ring_segments + 2);
-    its.indices.reserve((path.size() - 1) * ring_segments * 2 + ring_segments * 2);
-    std::vector<Vec3d> frame_u(path.size()), frame_v(path.size());
-    for (size_t i = 0; i < path.size(); ++i) {
-        Vec3d tangent = i == 0 ? path[1] - path[0] :
-            i + 1 == path.size() ? path[i] - path[i - 1] : path[i + 1] - path[i - 1];
-        if (tangent.squaredNorm() < 1e-12)
-            tangent = Vec3d::UnitZ();
-        tangent.normalize();
-        const Vec3d reference = std::abs(tangent.z()) < 0.9 ? Vec3d::UnitZ() : Vec3d::UnitY();
-        frame_u[i] = tangent.cross(reference).normalized();
-        frame_v[i] = tangent.cross(frame_u[i]).normalized();
-        for (int j = 0; j < ring_segments; ++j) {
-            const double angle = 2.0 * PI * double(j) / ring_segments;
-            const Vec3d point = path[i] + m_brush_radius *
-                (std::cos(angle) * frame_u[i] + std::sin(angle) * frame_v[i]);
-            its.vertices.emplace_back(point.cast<float>());
-        }
-    }
-
-    for (size_t i = 0; i + 1 < path.size(); ++i) {
-        for (int j = 0; j < ring_segments; ++j) {
-            const int next = (j + 1) % ring_segments;
-            const int a = int(i * ring_segments) + j;
-            const int b = int(i * ring_segments) + next;
-            const int c = int((i + 1) * ring_segments) + next;
-            const int d = int((i + 1) * ring_segments) + j;
-            its.indices.emplace_back(a, b, c);
-            its.indices.emplace_back(a, c, d);
-        }
-    }
-
-    const int start_center = int(its.vertices.size());
-    its.vertices.emplace_back(path.front().cast<float>());
-    const int end_center = int(its.vertices.size());
-    its.vertices.emplace_back(path.back().cast<float>());
-    const int end_ring = int((path.size() - 1) * ring_segments);
-    for (int j = 0; j < ring_segments; ++j) {
-        const int next = (j + 1) % ring_segments;
-        its.indices.emplace_back(start_center, next, j);
-        its.indices.emplace_back(end_center, end_ring + j, end_ring + next);
-    }
-    return TriangleMesh(std::move(its));
+    // Smoothed, and split into pieces where the stroke crosses itself; see BrushStroke.hpp.
+    return make_brush_stroke_cutters(m_brush_stroke_points, m_brush_radius);
 }
 
 void GLGizmoMeshBoolean::initialize_cutter_position()

@@ -46,6 +46,7 @@ add_executable(${_TEST_NAME}_tests
 	TestMD5.cpp
 	test_flush_vol_calc.cpp
 	test_triangulation.cpp
+	test_brush_stroke.cpp
 	test_tesselate.cpp
 	test_arc_fitter.cpp
 	test_wipe_tower2.cpp
