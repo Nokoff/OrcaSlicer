@@ -26,6 +26,11 @@
 #include "libslic3r/QuadricEdgeCollapse.hpp"
 #include <thread>
 #include <algorithm>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <limits>
+#include <mutex>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -406,107 +411,164 @@ ColorRGBA color_from_model_volume(const ModelVolume& model_volume)
     return color;
 }
 
-bool GLVolume::SimplifyMesh(const TriangleMesh& mesh, std::shared_ptr<GUI::GLModel> model, std::shared_ptr<std::atomic<bool>> readyFlag, LODLevel lod) const
+namespace {
+
+// Runs the LOD simplification jobs on at most two background threads. Loading many large objects
+// then neither starts a thread per job nor takes every core away from slicing.
+class LodSimplifyQueue
 {
-    return SimplifyMesh(mesh.its, model, readyFlag, lod);
+public:
+    static LodSimplifyQueue& instance()
+    {
+        // Never destroyed: a detached worker may still be running while the process exits.
+        static LodSimplifyQueue* queue = new LodSimplifyQueue();
+        return *queue;
+    }
+
+    void push(std::function<void()> job)
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_jobs.push_back(std::move(job));
+            if (m_idle_workers == 0 && m_workers < MaxWorkers) {
+                ++m_workers;
+                std::thread(&LodSimplifyQueue::run, this).detach();
+            }
+        }
+        m_condition.notify_one();
+    }
+
+private:
+    static constexpr size_t MaxWorkers = 2;
+
+    void run()
+    {
+        for (;;) {
+            std::function<void()> job;
+            {
+                std::unique_lock<std::mutex> lock(m_mutex);
+                ++m_idle_workers;
+                m_condition.wait(lock, [this] { return !m_jobs.empty(); });
+                --m_idle_workers;
+                job = std::move(m_jobs.front());
+                m_jobs.pop_front();
+            }
+            try {
+                job();
+            } catch (const CanceledException&) {
+                BOOST_LOG_TRIVIAL(info) << "LOD simplify: canceled, the volumes were released";
+            } catch (const std::exception& ex) {
+                BOOST_LOG_TRIVIAL(error) << "LOD simplify: failed: " << ex.what();
+            } catch (...) {
+                BOOST_LOG_TRIVIAL(error) << "LOD simplify: failed with an unknown exception";
+            }
+        }
+    }
+
+    std::mutex                        m_mutex;
+    std::condition_variable           m_condition;
+    std::deque<std::function<void()>> m_jobs;
+    size_t                            m_workers{ 0 };
+    size_t                            m_idle_workers{ 0 };
+};
+
+float lod_max_error(LODLevel lod, size_t faces)
+{
+    if (lod == LODLevel::Middle)
+        return faces > SUPER_LARGE_FACES ? MIDDLE_LOD_SUPER_LARGE_FACE_MAX_ERROR :
+               faces > LARGE_FACES       ? MIDDLE_LOD_LARGE_FACE_MAX_ERROR :
+                                           MIDDLE_LOD_NORMAL_FACE_MAX_ERROR;
+    return faces > SUPER_LARGE_FACES ? SMALL_LOD_SUPER_LARGE_FACE_MAX_ERROR :
+           faces > LARGE_FACES       ? SMALL_LOD_LARGE_FACE_MAX_ERROR :
+                                       SMALL_LOD_NORMAL_FACE_MAX_ERROR;
 }
 
-bool GLVolume::SimplifyMesh(const indexed_triangle_set& its, std::shared_ptr<GUI::GLModel> model, std::shared_ptr<std::atomic<bool>> readyFlag, LODLevel lod) const
+// Simplifies its in place (Ref: https://people.eecs.berkeley.edu/~jrs/meshpapers/GarlandHeckbert2.pdf)
+// and loads the result into model. Returns whether the result was accepted, so a coarser level can
+// continue from it.
+bool simplify_lod_level(indexed_triangle_set& its, size_t origin_faces, float max_error, const Vec3f& origin_min,
+                        const Vec3f& origin_max, const std::shared_ptr<GUI::GLModel>& model,
+                        const std::shared_ptr<std::atomic<bool>>& ready, const std::function<void()>& throw_on_cancel)
 {
-    if (its.indices.size() == 0 || its.vertices.size() == 0) 
-    { 
-        return false; 
+    its_quadric_edge_collapse(its, 0, &max_error, throw_on_cancel);
+
+    // Validate simplification quality. A rejected model is never marked ready, so it stays hidden.
+    const size_t end_faces = its.indices.size();
+    if (origin_faces < INIT_FACE_LOW_COUNT || (origin_faces < FINAL_FACE_LOW_COUNT && end_faces < origin_faces * QEM_FACE_RATIO)) {
+        BOOST_LOG_TRIVIAL(info) << "LOD simplify: rejected (too few faces) init=" << origin_faces << " end=" << end_faces;
+        return false;
     }
 
-    auto itsCopy = std::make_unique<indexed_triangle_set>(its);
-
-    float maxError = std::numeric_limits<float>::max();
-    if (lod == LODLevel::Middle) 
-    {
-        maxError = MIDDLE_LOD_NORMAL_FACE_MAX_ERROR;
-        if (its.indices.size() > SUPER_LARGE_FACES) 
-        { 
-            maxError = MIDDLE_LOD_SUPER_LARGE_FACE_MAX_ERROR; 
-        }
-        else if(its.indices.size() > LARGE_FACES)    
-        { 
-            maxError = MIDDLE_LOD_LARGE_FACE_MAX_ERROR; 
-        }
+    // Ensure the simplified mesh stays within the original bounding box.
+    Vec3f simplified_min = Vec3f::Constant(std::numeric_limits<float>::max());
+    Vec3f simplified_max = Vec3f::Constant(std::numeric_limits<float>::lowest());
+    for (const stl_vertex& v : its.vertices) {
+        simplified_min = simplified_min.cwiseMin(v);
+        simplified_max = simplified_max.cwiseMax(v);
     }
-    if (lod == LODLevel::Small) 
-    {
-        maxError = SMALL_LOD_NORMAL_FACE_MAX_ERROR;
-        if (its.indices.size() > SUPER_LARGE_FACES) 
-        { 
-            maxError = SMALL_LOD_SUPER_LARGE_FACE_MAX_ERROR; 
-        }
-        else if(its.indices.size() > LARGE_FACES)    
-        { 
-            maxError = SMALL_LOD_LARGE_FACE_MAX_ERROR; 
-        }
+    const Vec3f epsilon  = Vec3f::Constant(AABB_RANGE_EPSILON);
+    const bool  accepted = !its.vertices.empty() && ((origin_min - epsilon).array() < simplified_min.array()).all() &&
+                           ((origin_max + epsilon).array() > simplified_max.array()).all();
+    if (!accepted) {
+        BOOST_LOG_TRIVIAL(info) << "LOD simplify: rejected (out of AABB bounds)";
+    } else if (model.use_count() >= 2) {
+        // The model is render-disabled until the main thread sees ready
+        // (GLModel.hpp threading contract), so this write is exclusive to this thread.
+        model->init_from(its);
+        BOOST_LOG_TRIVIAL(info) << "LOD simplify: completed successfully, faces=" << origin_faces << " -> " << end_faces
+                                << " (use_count=" << model.use_count() << ")";
+    } else {
+        BOOST_LOG_TRIVIAL(info) << "LOD simplify: skipped init (use_count=" << model.use_count() << ")";
     }
 
-    TriangleMesh originMesh(*itsCopy);
+    // Last touch of the model: hand it over to the main thread. The release store pairs with the
+    // acquire load in promote_ready_lod_models(), making the init_from() writes above visible
+    // before enable_render() is called.
+    ready->store(true, std::memory_order_release);
+    return accepted;
+}
 
-    // Run simplification in background thread (async, detached)
-    // Ref: https://people.eecs.berkeley.edu/~jrs/meshpapers/GarlandHeckbert2.pdf
-    std::thread worker = std::thread(
-        [model, readyFlag, maxError, originMesh](std::unique_ptr<indexed_triangle_set> itsPtr) {
-            int      initFaceCount  = itsPtr->indices.size();
-            uint32_t triangleCount  = 0;
-            float    maxErrCopy     = maxError;
+} // namespace
 
-            its_quadric_edge_collapse(*itsPtr, triangleCount, &maxErrCopy);
+void GLVolume::SimplifyMeshAsync(std::shared_ptr<const TriangleMesh>  mesh,
+                                 std::shared_ptr<GUI::GLModel>        middleModel,
+                                 std::shared_ptr<std::atomic<bool>>   middleReady,
+                                 std::shared_ptr<GUI::GLModel>        smallModel,
+                                 std::shared_ptr<std::atomic<bool>>   smallReady)
+{
+    if (!mesh || mesh->its.indices.empty() || mesh->its.vertices.empty())
+        return;
 
-            // Validate simplification quality
-            int endFaceCount = (*itsPtr).indices.size();
-            if (initFaceCount < INIT_FACE_LOW_COUNT || (initFaceCount < FINAL_FACE_LOW_COUNT && endFaceCount < initFaceCount * QEM_FACE_RATIO)) 
-            {
-                BOOST_LOG_TRIVIAL(info) << "LOD simplify: rejected (too few faces) init=" << initFaceCount << " end=" << endFaceCount;
-                return;
-            }
+    // Only shared pointers are captured: the mesh is copied on the worker, not on the UI thread.
+    LodSimplifyQueue::instance().push([mesh, middleModel, middleReady, smallModel, smallReady]() mutable {
+        // The volumes drop their LOD models when the object is deleted or the scene reloaded.
+        // Then this job holds the last references and there is nobody left to simplify for.
+        const auto throw_on_cancel = [&middleModel, &smallModel]() {
+            if ((!middleModel || middleModel.use_count() == 1) && smallModel.use_count() == 1)
+                throw CanceledException();
+        };
+        throw_on_cancel();
 
-            TriangleMesh simplifiedMesh(*itsPtr);
-            Vec3f        originMin  = originMesh.stats().min - Vec3f(AABB_RANGE_EPSILON, AABB_RANGE_EPSILON, AABB_RANGE_EPSILON);
-            Vec3f        originMax  = originMesh.stats().max + Vec3f(AABB_RANGE_EPSILON, AABB_RANGE_EPSILON, AABB_RANGE_EPSILON);
+        const size_t origin_faces = mesh->its.indices.size();
+        const Vec3f  origin_min   = mesh->stats().min;
+        const Vec3f  origin_max   = mesh->stats().max;
 
-            // Ensure simplified mesh stays within original bounding box
-            if (originMin.x() < simplifiedMesh.stats().min.x() &&
-                originMin.y() < simplifiedMesh.stats().min.y() &&
-                originMin.z() < simplifiedMesh.stats().min.z() &&
-                originMax.x() > simplifiedMesh.stats().max.x() &&
-                originMax.y() > simplifiedMesh.stats().max.y() &&
-                originMax.z() > simplifiedMesh.stats().max.z()) {
-                if (model && model.use_count() >= 2) {
-                    // The model is render-disabled until the main thread sees
-                    // readyFlag (GLModel.hpp threading contract), so this
-                    // write is exclusive to this thread.
-                    model->init_from(simplifiedMesh);
-                    BOOST_LOG_TRIVIAL(info) << "LOD simplify: completed successfully, faces=" << initFaceCount
-                                            << " -> " << endFaceCount
-                                            << " (use_count=" << model.use_count() << ")";
-                } else {
-                    BOOST_LOG_TRIVIAL(info) << "LOD simplify: skipped init (use_count="
-                                                << (model ? model.use_count() : 0) << ")";
-                }
-            } else {
-                BOOST_LOG_TRIVIAL(info) << "LOD simplify: rejected (out of AABB bounds)";
-            }
-
-            // Last touch of the model: hand it over to the main thread. The
-            // release store pairs with the acquire load in
-            // promote_ready_lod_models(), making the init_from() writes above
-            // visible before enable_render() is called.
-            if (readyFlag)
-                readyFlag->store(true, std::memory_order_release);
-        },
-        std::move(itsCopy));
-
-    if (worker.joinable()) 
-    {
-        worker.detach();
-    }
-    return true;
+        indexed_triangle_set its = mesh->its;
+        const bool middle_accepted = simplify_lod_level(its, origin_faces, lod_max_error(LODLevel::Middle, origin_faces), origin_min,
+                                                        origin_max, middleModel, middleReady, throw_on_cancel);
+        // Once it is ready the UI thread may upload the middle model to the GPU. Let go of it now,
+        // so the last reference, and with it the GPU buffers, is always released on the UI thread.
+        middleModel.reset();
+        middleReady.reset();
+        // The small level allows a larger error, so it continues from the much smaller middle level
+        // instead of simplifying the whole mesh a second time.
+        if (!middle_accepted)
+            its = mesh->its;
+        simplify_lod_level(its, origin_faces, lod_max_error(LODLevel::Small, origin_faces), origin_min, origin_max, smallModel,
+                           smallReady, throw_on_cancel);
+        smallModel.reset();
+        smallReady.reset();
+    });
 }
 
 void GLVolume::set_bounding_boxes_as_dirty()
@@ -981,12 +1043,11 @@ int GLVolumeCollection::load_object_volume(const ModelObject* model_object,
         // is observed.
         v.m_modelMiddle->disable_render();
         v.m_lodMiddleReady = std::make_shared<std::atomic<bool>>(false);
-        v.SimplifyMesh(mesh, v.m_modelMiddle, v.m_lodMiddleReady, LODLevel::Middle);
 
         v.m_modelSmall = std::make_shared<GUI::GLModel>();
         v.m_modelSmall->disable_render();
         v.m_lodSmallReady = std::make_shared<std::atomic<bool>>(false);
-        v.SimplifyMesh(mesh, v.m_modelSmall, v.m_lodSmallReady, LODLevel::Small);
+        GLVolume::SimplifyMeshAsync(meshSharedPtr, v.m_modelMiddle, v.m_lodMiddleReady, v.m_modelSmall, v.m_lodSmallReady);
     } else if (!lodEnabled) {
         BOOST_LOG_TRIVIAL(info) << "LOD: Disabled for '" << v.name << "'";
     }

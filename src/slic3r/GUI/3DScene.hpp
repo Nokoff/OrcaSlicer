@@ -376,9 +376,13 @@ public:
      */
     void RenderMmuSegmentsForPicking();
 
-    // LOD mesh simplification (async, uses quadric edge collapse)
-    bool SimplifyMesh(const TriangleMesh& mesh, std::shared_ptr<GUI::GLModel> model, std::shared_ptr<std::atomic<bool>> readyFlag, LODLevel lod) const;
-    bool SimplifyMesh(const indexed_triangle_set& its, std::shared_ptr<GUI::GLModel> model, std::shared_ptr<std::atomic<bool>> readyFlag, LODLevel lod) const;
+    // LOD mesh simplification (async, uses quadric edge collapse): fills the middle and then the small
+    // model on a background worker and sets each ready flag when that model may be rendered.
+    static void SimplifyMeshAsync(std::shared_ptr<const TriangleMesh> mesh,
+                                  std::shared_ptr<GUI::GLModel>       middleModel,
+                                  std::shared_ptr<std::atomic<bool>>  middleReady,
+                                  std::shared_ptr<GUI::GLModel>       smallModel,
+                                  std::shared_ptr<std::atomic<bool>>  smallReady);
     // Main-thread handoff: enable LOD models whose background initialization has completed.
     // Returns true when the model used by the current LOD level changes.
     bool promote_ready_lod_models();

@@ -15,6 +15,11 @@
 #include <boost/filesystem/operations.hpp>
 #include <boost/algorithm/string/predicate.hpp>
 
+#include <limits>
+
+#include <tbb/blocked_range.h>
+#include <tbb/parallel_reduce.h>
+
 #if ENABLE_SMOOTH_NORMALS
 #include <igl/per_face_normals.h>
 #include <igl/per_corner_normals.h>
@@ -492,26 +497,46 @@ void GLModel::init_from(const indexed_triangle_set& its)
 
     Geometry& data = m_render_data.geometry;
     data.format = { Geometry::EPrimitiveType::Triangles, Geometry::EVertexLayout::P3N3 };
-    data.reserve_vertices(3 * its.indices.size());
-    data.reserve_indices(3 * its.indices.size());
 
-    // vertices + indices
-    unsigned int vertices_counter = 0;
-    for (uint32_t i = 0; i < its.indices.size(); ++i) {
-        const stl_triangle_vertex_indices face = its.indices[i];
-        const stl_vertex                  vertex[3] = { its.vertices[face[0]], its.vertices[face[1]], its.vertices[face[2]] };
-        const stl_vertex                  n = face_normal_normalized(vertex);
-        for (size_t j = 0; j < 3; ++j) {
-            data.add_vertex(vertex[j], n);
-        }
-        vertices_counter += 3;
-        data.add_triangle(vertices_counter - 3, vertices_counter - 2, vertices_counter - 1);
-    }
+    // Every triangle gets its own three vertices carrying the face normal, so each triangle's
+    // slots are known up front and large meshes can be filled in parallel.
+    const size_t facets_count = its.indices.size();
+    const size_t vertex_stride = Geometry::vertex_stride_floats(data.format);
+    data.vertices.resize(3 * facets_count * vertex_stride);
+    data.indices.resize(3 * facets_count);
 
-    // update bounding box
-    for (size_t i = 0; i < vertices_count(); ++i) {
-        m_bounding_box.merge(data.extract_position_3(i).cast<double>());
-    }
+    struct Bounds
+    {
+        Vec3f min{ Vec3f::Constant(std::numeric_limits<float>::max()) };
+        Vec3f max{ Vec3f::Constant(std::numeric_limits<float>::lowest()) };
+    };
+    const Bounds bounds = tbb::parallel_reduce(
+        tbb::blocked_range<size_t>(0, facets_count, 4096), Bounds{},
+        [&its, &data, vertex_stride](const tbb::blocked_range<size_t>& range, Bounds bounds) {
+            for (size_t i = range.begin(); i < range.end(); ++i) {
+                const stl_triangle_vertex_indices face = its.indices[i];
+                const stl_vertex                  vertex[3] = { its.vertices[face[0]], its.vertices[face[1]], its.vertices[face[2]] };
+                const stl_vertex                  n = face_normal_normalized(vertex);
+                for (size_t j = 0; j < 3; ++j) {
+                    const size_t id  = 3 * i + j;
+                    float*       out = data.vertices.data() + id * vertex_stride;
+                    out[0] = vertex[j].x(); out[1] = vertex[j].y(); out[2] = vertex[j].z();
+                    out[3] = n.x();         out[4] = n.y();         out[5] = n.z();
+                    data.indices[id] = static_cast<unsigned int>(id);
+                    bounds.min = bounds.min.cwiseMin(vertex[j]);
+                    bounds.max = bounds.max.cwiseMax(vertex[j]);
+                }
+            }
+            return bounds;
+        },
+        [](Bounds a, const Bounds& b) {
+            a.min = a.min.cwiseMin(b.min);
+            a.max = a.max.cwiseMax(b.max);
+            return a;
+        });
+
+    m_bounding_box.merge(bounds.min.cast<double>());
+    m_bounding_box.merge(bounds.max.cast<double>());
 }
 
 void GLModel::init_from(const Polygons& polygons, float z)
