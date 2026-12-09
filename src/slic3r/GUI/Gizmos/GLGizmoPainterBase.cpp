@@ -1636,6 +1636,8 @@ void TriangleSelectorPatch::render(ImGuiWrapper* imgui, const Transform3d& matri
     if (!shader)
         return;
     assert(shader->get_name() == "gouraud" || shader->get_name() == "mm_gouraud");
+    render_base_surface(*shader);
+
     bool  show_wireframe = false;
     if (wxGetApp().plater()->is_wireframe_enabled()) {
         if (m_need_wireframe && wxGetApp().plater()->is_show_wireframe()) {
@@ -2037,6 +2039,73 @@ void TriangleSelectorPatch::release_geometry()
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", Line %1%: released geometry")%__LINE__;
 }
 
+void TriangleSelectorPatch::render_base_surface(GLShaderProgram& shader)
+{
+    if (m_ebt_colors.empty())
+        return;
+
+    if (m_base_VBO_id == 0) {
+        // The original triangles keep their vertices when split, so this never needs rebuilding.
+        std::vector<float> vertices;
+        vertices.reserve(size_t(m_orig_size_indices) * 9);
+        for (int facet_idx = 0; facet_idx < m_orig_size_indices; ++facet_idx) {
+            const Triangle& triangle = m_triangles[facet_idx];
+            if (!triangle.valid())
+                continue;
+            for (int i = 0; i < 3; ++i) {
+                const Vec3f& vertex = m_vertices[triangle.verts_idxs[i]].v;
+                vertices.insert(vertices.end(), {vertex.x(), vertex.y(), vertex.z()});
+            }
+        }
+        if (vertices.empty())
+            return;
+        glsafe(::glGenBuffers(1, &m_base_VBO_id));
+        glsafe(::glBindBuffer(GL_ARRAY_BUFFER, m_base_VBO_id));
+        glsafe(::glBufferData(GL_ARRAY_BUFFER, vertices.size() * sizeof(float), vertices.data(), GL_STATIC_DRAW));
+        glsafe(::glBindBuffer(GL_ARRAY_BUFFER, 0));
+        m_base_vertex_count = vertices.size() / 3;
+    }
+
+    // The buffer holds positions only, so it must not be drawn as wireframe.
+    if (wxGetApp().plater()->is_wireframe_enabled())
+        shader.set_uniform("show_wireframe", false);
+    shader.set_uniform("uniform_color", adjust_color_for_rendering(m_ebt_colors.front()));
+
+    glsafe(::glBindBuffer(GL_ARRAY_BUFFER, m_base_VBO_id));
+    const GLint position_id = shader.get_attrib_location("v_position");
+    if (position_id != -1) {
+        glsafe(::glVertexAttribPointer(position_id, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), nullptr));
+        glsafe(::glEnableVertexAttribArray(position_id));
+    }
+    // Kept enabled for AMD, see render(int, bool).
+    const GLint barycentric_id = shader.get_attrib_location("v_barycentric");
+    if (barycentric_id != -1) {
+        glsafe(::glVertexAttribPointer(barycentric_id, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), nullptr));
+        glsafe(::glEnableVertexAttribArray(barycentric_id));
+    }
+
+    // Push the base surface slightly away from the camera, so the painted triangles always win the depth test
+    // and the base only shows where they leave a crack.
+    glsafe(::glEnable(GL_POLYGON_OFFSET_FILL));
+    glsafe(::glPolygonOffset(1.f, 1.f));
+    glsafe(::glDrawArrays(GL_TRIANGLES, 0, GLsizei(m_base_vertex_count)));
+    glsafe(::glDisable(GL_POLYGON_OFFSET_FILL));
+
+    if (position_id != -1)
+        glsafe(::glDisableVertexAttribArray(position_id));
+    if (barycentric_id != -1)
+        glsafe(::glDisableVertexAttribArray(barycentric_id));
+    glsafe(::glBindBuffer(GL_ARRAY_BUFFER, 0));
+}
+
+void TriangleSelectorPatch::release_base_surface()
+{
+    if (m_base_VBO_id != 0)
+        glsafe(::glDeleteBuffers(1, &m_base_VBO_id));
+    m_base_VBO_id       = 0;
+    m_base_vertex_count = 0;
+}
+
 std::vector<unsigned int> TriangleSelectorPatch::DetachGlResources()
 {
     std::vector<unsigned int> buffer_ids;
@@ -2045,6 +2114,10 @@ std::vector<unsigned int> TriangleSelectorPatch::DetachGlResources()
             buffer_ids.push_back(id);
         id = 0;
     }
+    if (m_base_VBO_id != 0)
+        buffer_ids.push_back(m_base_VBO_id);
+    m_base_VBO_id       = 0;
+    m_base_vertex_count = 0;
     return buffer_ids;
 }
 
@@ -2055,6 +2128,7 @@ void TriangleSelectorPatch::ReleaseGlResources()
             glsafe(::glDeleteBuffers(1, &id));
         id = 0;
     }
+    release_base_surface();
 }
 
 void TriangleSelectorPatch::finalize_vertices()

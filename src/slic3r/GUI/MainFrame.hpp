@@ -38,6 +38,7 @@
 
 class Notebook;
 class wxBookCtrlBase;
+class wxNotebook;
 class wxProgressDialog;
 
 namespace Slic3r {
@@ -107,6 +108,16 @@ class MainFrame : public DPIFrame
     wxMenuItem* m_menu_item_reslice_now { nullptr };
     wxSizer*    m_main_sizer{ nullptr };
 
+    struct ProjectTab {
+        wxString filename;
+        wxString draft;
+    };
+    std::vector<ProjectTab> m_projects;
+    wxNotebook *m_project_tabs = nullptr;
+    int find_project_tab(const wxString &filename) const;
+    void refresh_project_tabs();
+    bool confirm_project_draft(const ProjectTab &tab);
+
     size_t      m_last_selected_tab;
 
     std::string     get_base_name(const wxString &full_name, const char *extension = nullptr) const;
@@ -156,19 +167,14 @@ class MainFrame : public DPIFrame
         std::wstring GetThumbnailUrl(int index) const;
         std::string  GetThumbnailUrl_str(int index) const;
 
-        virtual void AddFileToHistory(const wxString &file);
-        virtual void RemoveFileFromHistory(size_t i);
-        size_t FindFileInHistory(const wxString &file);
-
-        void LoadThumbnails();
-
+        bool Replace(const std::vector<std::string>& projects, const wxString& changed_file = {});
         void SetMaxFiles(int max);
     private:
         std::deque<std::string> m_thumbnails;
-        bool m_load_called = false;
     };
 
     FileHistory m_recent_projects;
+    void notify_recent_projects(int images, bool update_home = true);
 
     enum class ESettingsLayout
     {
@@ -258,6 +264,10 @@ public:
     void update_filament_tab_ui();
 
     void        update_title();
+    void remember_project(const wxString &filename);
+    void remove_project_draft(const wxString &filename);
+    bool suspend_project();
+    wxString project_draft(const wxString &filename) const;
     void        set_max_recent_count(int max);
 
     void        show_publish_button(bool show);
@@ -346,11 +356,11 @@ public:
     bool save_project_as(const wxString& filename = wxString());
 
     void        add_to_recent_projects(const wxString& filename);
+    bool        refresh_recent_projects();
     void        get_recent_projects(boost::property_tree::wptree &tree, int images);
     void        get_recent_projects(nlohmann::json& data, int images);
-    void        open_recent_project(size_t file_id, wxString const & filename);
-    void        remove_recent_project(size_t file_id, wxString const &filename);
-    void        sm_remove_recent_project(wxString const& filename);
+    void        open_recent_project(const wxString& filename);
+    void        remove_recent_project(const wxString& filename, bool update_home = true);
 
     void        technology_changed();
 

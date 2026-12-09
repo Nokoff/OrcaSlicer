@@ -1,7 +1,12 @@
 #include "MainFrame.hpp"
 
 #include <wx/panel.h>
+#include <wx/wfstream.h>
 #include <wx/notebook.h>
+#ifdef __WXMSW__
+#include <wx/dcclient.h>
+#include <commctrl.h>
+#endif
 #include <wx/listbook.h>
 #include <wx/simplebook.h>
 #include <wx/icon.h>
@@ -263,7 +268,7 @@ DPIFrame(NULL, wxID_ANY, "", wxDefaultPosition, wxDefaultSize, BORDERLESS_FRAME_
     wxString max_recent_count_str = wxGetApp().app_config->get("max_recent_count");
     long max_recent_count = 18;
     if (max_recent_count_str.ToLong(&max_recent_count))
-        set_max_recent_count((int)max_recent_count);
+        m_recent_projects.SetMaxFiles(int(std::clamp(max_recent_count, 0L, 10000L)));
 
     //reset log level
     auto loglevel = wxGetApp().app_config->get("log_severity_level");
@@ -463,6 +468,90 @@ DPIFrame(NULL, wxID_ANY, "", wxDefaultPosition, wxDefaultSize, BORDERLESS_FRAME_
 #endif // __WINDOWS__
 
 
+    auto *navigation_header = m_tabpanel->GetBtnsListCtrl();
+    m_project_tabs = new wxNotebook(navigation_header, wxID_ANY);
+#ifdef __WXMSW__
+    // Windows paints native notebook headers with system colours even when
+    // the application has its own dark theme. Keep native layout and hit testing.
+    m_project_tabs->Bind(wxEVT_PAINT, [this](wxPaintEvent &event) {
+        if (!wxGetApp().dark_mode()) {
+            event.Skip();
+            return;
+        }
+        wxPaintDC dc(m_project_tabs);
+        dc.SetBackground(wxBrush(StateColor::darkModeColorFor("#FFFFFF")));
+        dc.Clear();
+        dc.SetFont(m_project_tabs->GetFont());
+        dc.SetTextForeground(StateColor::darkModeColorFor("#262E30"));
+        dc.SetPen(*wxTRANSPARENT_PEN);
+        for (size_t i = 0; i < m_project_tabs->GetPageCount(); ++i) {
+            RECT bounds;
+            if (!TabCtrl_GetItemRect(m_project_tabs->GetHWND(), i, &bounds))
+                continue;
+            const wxRect rect(bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top);
+            const bool selected = int(i) == m_project_tabs->GetSelection();
+            wxDCClipper clip(dc, rect);
+            dc.SetBrush(wxBrush(StateColor::darkModeColorFor(selected ? "#DFDFDF" : "#F8F8F8")));
+            dc.DrawRectangle(rect);
+            dc.DrawLabel(m_project_tabs->GetPageText(i), rect, wxALIGN_CENTER);
+            if (selected) {
+                const int height = m_project_tabs->FromDIP(m_project_tabs->HasFocus() ? 3 : 2);
+                dc.SetBrush(wxBrush(StateColor::darkModeColorFor("#1F8EEA")));
+                dc.DrawRectangle(rect.x, rect.GetBottom() + 1 - height, rect.width, height);
+            }
+        }
+    });
+#endif
+    m_project_tabs->SetMinSize(wxSize(-1, FromDIP(32)));
+    navigation_header->GetSizer()->Add(m_project_tabs, 0, wxEXPAND);
+    m_project_tabs->Hide();
+    m_project_tabs->Bind(wxEVT_NOTEBOOK_PAGE_CHANGED, [this](wxBookCtrlEvent &event) {
+        const int next = event.GetSelection();
+        // On Windows only PAGE_CHANGED reliably identifies the requested tab.
+        // Keep the selection on the current project until loading succeeds.
+        const int current = find_project_tab(m_plater->get_project_filename(".3mf"));
+        if (current != wxNOT_FOUND && next != current)
+            m_project_tabs->ChangeSelection(current);
+        if (next >= 0 && size_t(next) < m_projects.size()) {
+            const wxString filename = m_projects[next].filename;
+            CallAfter([this, filename] {
+                if (can_open_project() && !m_plater->get_view3D_canvas3D()->get_gizmos_manager().is_in_editing_mode(true))
+                    m_plater->load_project(filename, "<loadall>");
+            });
+        }
+    });
+    m_project_tabs->Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent &event) {
+        const int index = m_project_tabs->HitTest(event.GetPosition());
+        if (index == wxNOT_FOUND || index != m_project_tabs->GetSelection() ||
+            index == find_project_tab(m_plater->get_project_filename(".3mf"))) {
+            event.Skip();
+            return;
+        }
+        if (can_open_project() && !m_plater->get_view3D_canvas3D()->get_gizmos_manager().is_in_editing_mode(true))
+            m_plater->load_project(wxString(m_projects[index].filename), "<loadall>");
+    });
+    m_project_tabs->Bind(wxEVT_MIDDLE_UP, [this](wxMouseEvent &event) {
+        const int index = m_project_tabs->HitTest(event.GetPosition());
+        if (index == wxNOT_FOUND || !can_open_project())
+            return;
+        const wxString closing = m_projects[index].filename;
+        if (index == find_project_tab(m_plater->get_project_filename(".3mf"))) {
+            if (m_projects.size() < 2 || m_plater->get_view3D_canvas3D()->get_gizmos_manager().is_in_editing_mode(true))
+                return;
+            const wxString next = m_projects[index == 0 ? 1 : index - 1].filename;
+            m_plater->load_project(next, "<loadall>");
+            if (find_project_tab(m_plater->get_project_filename(".3mf")) != find_project_tab(next))
+                return;
+        }
+        if (!confirm_project_draft(m_projects[index]))
+            return;
+        remove_project_draft(closing);
+        m_projects.erase(m_projects.begin() + index);
+        wxEventBlocker block(m_project_tabs, wxEVT_NOTEBOOK_PAGE_CHANGED);
+        m_project_tabs->DeletePage(index);
+        refresh_project_tabs();
+    });
+    m_project_tabs->SetToolTip(_L("Middle-click a project tab to close it."));
     sizer->Add(m_main_sizer, 1, wxEXPAND);
     SetSizerAndFit(sizer);
     // initialize layout from config
@@ -540,6 +629,16 @@ DPIFrame(NULL, wxID_ANY, "", wxDefaultPosition, wxDefaultSize, BORDERLESS_FRAME_
             event.Veto();
             return;
         }
+        const int active_project = find_project_tab(m_plater->get_project_filename(".3mf"));
+        for (size_t i = 0; i < m_projects.size(); ++i) {
+            if (event.CanVeto() && int(i) != active_project && !confirm_project_draft(m_projects[i])) {
+                event.Veto();
+                return;
+            }
+        }
+        for (const auto &tab : m_projects)
+            if (event.CanVeto() && !tab.draft.empty())
+                wxRemoveFile(tab.draft);
         if (close_project) // not set when quitting cannot be vetoed
             close_project();
 
@@ -573,8 +672,11 @@ DPIFrame(NULL, wxID_ANY, "", wxDefaultPosition, wxDefaultSize, BORDERLESS_FRAME_
     //FIXME it seems this method is not called on application start-up, at least not on Windows. Why?
     // The same applies to wxEVT_CREATE, it is not being called on startup on Windows.
     Bind(wxEVT_ACTIVATE, [this](wxActivateEvent& event) {
-        if (m_plater != nullptr && event.GetActive())
+        if (m_plater != nullptr && event.GetActive()) {
             m_plater->on_activate();
+            if (wxGetApp().mainframe == this && !wxGetApp().is_gcode_viewer() && refresh_recent_projects())
+                notify_recent_projects(INT_MAX);
+        }
         NotifyActivateChange(event.GetActive());
         event.Skip();
     });
@@ -1122,9 +1224,117 @@ void MainFrame::update_filament_tab_ui()
     wxGetApp().get_tab(Preset::Type::TYPE_FILAMENT)->update_tab_ui();
 }
 
+int MainFrame::find_project_tab(const wxString &filename) const
+{
+    if (!filename.empty())
+        for (size_t i = 0; i < m_projects.size(); ++i)
+            if (wxFileName(m_projects[i].filename).SameAs(wxFileName(filename)))
+                return int(i);
+    return wxNOT_FOUND;
+}
+
+void MainFrame::refresh_project_tabs()
+{
+    if (!m_project_tabs)
+        return;
+    const int active = find_project_tab(m_plater->get_project_filename(".3mf"));
+    for (size_t i = 0; i < m_projects.size(); ++i) {
+        wxString label = wxFileName(m_projects[i].filename).GetFullName();
+        if (!m_projects[i].draft.empty())
+            label += " *";
+        m_project_tabs->SetPageText(i, label);
+    }
+    if (active != wxNOT_FOUND)
+        m_project_tabs->ChangeSelection(active);
+    if (m_project_tabs->Show(m_projects.size() > 1 || (active == wxNOT_FOUND && !m_projects.empty()))) {
+        m_tabpanel->GetBtnsListCtrl()->InvalidateBestSize();
+        m_tabpanel->SendSizeEvent();
+    }
+    Layout();
+}
+
+void MainFrame::remember_project(const wxString &filename)
+{
+    if (!m_project_tabs || filename.empty())
+        return;
+    if (find_project_tab(filename) == wxNOT_FOUND) {
+        m_projects.push_back({filename, {}});
+        wxEventBlocker block(m_project_tabs, wxEVT_NOTEBOOK_PAGE_CHANGED);
+        auto *page = new wxPanel(m_project_tabs);
+        wxGetApp().UpdateDarkUI(page);
+        m_project_tabs->AddPage(page, wxFileName(filename).GetFullName());
+    }
+    refresh_project_tabs();
+}
+
+wxString MainFrame::project_draft(const wxString &filename) const
+{
+    const int index = find_project_tab(filename);
+    return index == wxNOT_FOUND ? wxString() : m_projects[index].draft;
+}
+
+void MainFrame::remove_project_draft(const wxString &filename)
+{
+    const int index = find_project_tab(filename);
+    if (index != wxNOT_FOUND && !m_projects[index].draft.empty()) {
+        wxRemoveFile(m_projects[index].draft);
+        m_projects[index].draft.clear();
+    }
+}
+
+bool MainFrame::suspend_project()
+{
+    const wxString filename = m_plater->get_project_filename(".3mf");
+    remember_project(filename);
+    const int index = find_project_tab(filename);
+    if (index == wxNOT_FOUND)
+        return false;
+    if (m_projects[index].draft.empty() && !m_plater->is_project_dirty() && m_plater->up_to_date(false, false))
+        return true;
+    namespace fs = boost::filesystem;
+    boost::system::error_code error;
+    const auto directory = fs::temp_directory_path(error);
+    if (error) {
+        wxMessageBox(_L("Could not access the temporary folder for project tabs."), _L("Project tabs"), wxOK, this);
+        return false;
+    }
+    const auto draft = directory / fs::unique_path("snapmaker-project-%%%%-%%%%-%%%%.3mf");
+    if (m_plater->export_3mf(draft, SaveStrategy::Silence | SaveStrategy::SplitModel | SaveStrategy::ShareMesh |
+                             SaveStrategy::FullPathSources) < 0) {
+        boost::system::error_code ignored;
+        fs::remove(draft, ignored);
+        wxMessageBox(_L("Could not preserve the current project. The tab switch was cancelled."), _L("Project tabs"), wxOK, this);
+        return false;
+    }
+    remove_project_draft(filename);
+    m_projects[index].draft = from_u8(draft.string());
+    refresh_project_tabs();
+    return true;
+}
+
+bool MainFrame::confirm_project_draft(const ProjectTab &tab)
+{
+    if (tab.draft.empty())
+        return true;
+    const int answer = wxMessageBox(wxString::Format(_L("Save changes to %s?"), tab.filename), _L("Project tabs"),
+                                    wxYES_NO | wxCANCEL | wxICON_QUESTION, this);
+    if (answer != wxYES)
+        return answer == wxNO;
+    wxFileInputStream source(tab.draft);
+    wxTempFileOutputStream destination(tab.filename);
+    if (source.IsOk() && destination.IsOk()) {
+        source.Read(destination);
+        if (source.Eof() && destination.IsOk() && source.GetLength() == destination.GetLength() && destination.Commit())
+            return true;
+    }
+    wxMessageBox(_L("Could not save the project."), tab.filename, wxOK | wxICON_ERROR, this);
+    return false;
+}
+
 void MainFrame::update_title()
 {
-    return;
+    if (m_plater && !m_projects.empty())
+        refresh_project_tabs();
 }
 
 void MainFrame::show_publish_button(bool show)
@@ -2363,6 +2573,11 @@ void MainFrame::on_sys_color_changed()
 
 #ifdef __WXMSW__
     wxGetApp().UpdateDarkUI(m_tabpanel);
+    if (m_project_tabs) {
+        for (size_t i = 0; i < m_project_tabs->GetPageCount(); ++i)
+            wxGetApp().UpdateDarkUI(m_project_tabs->GetPage(i));
+        m_project_tabs->Refresh();
+    }
  //   m_statusbar->update_dark_ui();
 #ifdef _MSW_DARK_MODE
     // update common mode sizer
@@ -2612,17 +2827,11 @@ void MainFrame::init_menubar_as_editor()
         m_recent_projects.UseMenu(recent_projects_menu);
         Bind(wxEVT_MENU, [this](wxCommandEvent& evt) {
             size_t file_id = evt.GetId() - wxID_FILE1;
-            wxString filename = m_recent_projects.GetHistoryFile(file_id);
-                open_recent_project(file_id, filename);
+            if (file_id < m_recent_projects.GetCount())
+                open_recent_project(m_recent_projects.GetHistoryFile(file_id));
             }, wxID_FILE1, wxID_FILE1 + 49); // [5050, 5100)
 
-        std::vector<std::string> recent_projects = wxGetApp().app_config->get_recent_projects();
-        std::reverse(recent_projects.begin(), recent_projects.end());
-        for (const std::string& project : recent_projects)
-        {
-            m_recent_projects.AddFileToHistory(from_u8(project));
-        }
-        m_recent_projects.LoadThumbnails();
+        refresh_recent_projects();
 
         Bind(wxEVT_UPDATE_UI, [this](wxUpdateUIEvent& evt) { evt.Enable(can_open_project() && (m_recent_projects.GetCount() > 0)); }, recent_projects_submenu->GetId());
 
@@ -3337,25 +3546,14 @@ void MainFrame::init_menubar_as_editor()
 
 void MainFrame::set_max_recent_count(int max)
 {
-    max = max < 0 ? 0 : max > 10000 ? 10000 : max;
-    size_t count = m_recent_projects.GetCount();
+    max = std::clamp(max, 0, 10000);
     m_recent_projects.SetMaxFiles(max);
-    if (count != m_recent_projects.GetCount()) {
-        count = m_recent_projects.GetCount();
-        std::vector<std::string> recent_projects;
-        for (size_t i = 0; i < count; ++i) {
-            recent_projects.push_back(into_u8(m_recent_projects.GetHistoryFile(i)));
-        }
-        wxGetApp().app_config->set_recent_projects(recent_projects);
-        wxGetApp().app_config->save();
-        m_webview->SendRecentList(-1);
-
-        // wcp 订阅
-        json data;
-        wxGetApp().mainframe->get_recent_projects(data, INT_MAX);
-        wxGetApp().recent_file_notify(data);
-        
-    }
+    const auto projects = wxGetApp().app_config->update_recent_projects([max](auto& history) {
+        if (history.size() > size_t(max))
+            history.resize(max);
+    });
+    if (projects && m_recent_projects.Replace(*projects))
+        notify_recent_projects(-1);
 }
 
 void MainFrame::open_menubar_item(const wxString& menu_name,const wxString& item_name)
@@ -3874,23 +4072,44 @@ void MainFrame::set_print_button_to_default(PrintSelectType select_type)
 
 void MainFrame::add_to_recent_projects(const wxString& filename)
 {
-    if (wxFileExists(filename))
-    {
-        m_recent_projects.AddFileToHistory(filename);
-        std::vector<std::string> recent_projects;
-        size_t count = m_recent_projects.GetCount();
-        for (size_t i = 0; i < count; ++i)
-        {
-            recent_projects.push_back(into_u8(m_recent_projects.GetHistoryFile(i)));
-        }
-        wxGetApp().app_config->set_recent_projects(recent_projects);
-        m_webview->SendRecentList(0);
+    const size_t limit = m_recent_projects.GetMaxFiles();
+    if (limit == 0 || !wxFileExists(filename))
+        return;
 
-        // wcp 订阅
-        json data;
-        wxGetApp().mainframe->get_recent_projects(data, INT_MAX);
-        wxGetApp().recent_file_notify(data);
+    // Match wxFileHistory's case and path handling without resolving network paths.
+    const auto normalize = [](wxFileName path) {
+        path.Normalize(wxPATH_NORM_DOTS | wxPATH_NORM_TILDE | wxPATH_NORM_CASE | wxPATH_NORM_ABSOLUTE);
+        return path.GetFullPath();
+    };
+    const wxString path = normalize(wxFileName(filename));
+    const auto projects = wxGetApp().app_config->update_recent_projects([&](auto& history) {
+        history.erase(std::remove_if(history.begin(), history.end(), [&](const std::string& entry) {
+            return path == normalize(wxFileName(from_u8(entry)));
+        }), history.end());
+        history.insert(history.begin(), into_u8(filename));
+        if (history.size() > limit)
+            history.resize(limit);
+    });
+    if (projects) {
+        m_recent_projects.Replace(*projects, filename);
+        notify_recent_projects(INT_MAX);
     }
+}
+
+bool MainFrame::refresh_recent_projects()
+{
+    const auto projects = wxGetApp().app_config->update_recent_projects();
+    return projects && m_recent_projects.Replace(*projects);
+}
+
+void MainFrame::notify_recent_projects(int images, bool update_home)
+{
+    if (update_home && m_webview)
+        m_webview->SendRecentList(images);
+
+    json data;
+    get_recent_projects(data, INT_MAX);
+    wxGetApp().recent_file_notify(data);
 }
 
 std::string MainFrame::FileHistory::GetThumbnailUrl_str(int index) const 
@@ -3912,49 +4131,47 @@ std::wstring MainFrame::FileHistory::GetThumbnailUrl(int index) const
     return wss.str();
 }
 
-void MainFrame::FileHistory::AddFileToHistory(const wxString &file)
+bool MainFrame::FileHistory::Replace(const std::vector<std::string>& projects, const wxString& changed_file)
 {
-    if (this->m_fileMaxFiles == 0)
-        return;
-    wxFileHistory::AddFileToHistory(file);
-    if (m_load_called)
-        m_thumbnails.push_front(bbs_3mf_get_thumbnail(into_u8(file).c_str()));
-    else
-        m_thumbnails.push_front("");
-}
+    const size_t count = std::min(projects.size(), size_t(GetMaxFiles()));
+    if (count == GetCount() && std::equal(projects.begin(), projects.begin() + count, m_fileHistory.begin(),
+        [](const std::string& project, const wxString& current) { return from_u8(project) == current; })) {
+        if (count > 0 && !changed_file.empty() && GetHistoryFile(0) == changed_file)
+            m_thumbnails[0] = bbs_3mf_get_thumbnail(into_u8(changed_file).c_str());
+        return false;
+    }
 
-void MainFrame::FileHistory::RemoveFileFromHistory(size_t i)
-{
-    if (i >= m_thumbnails.size()) // FIX zero max
-        return;
-    wxFileHistory::RemoveFileFromHistory(i);
-    m_thumbnails.erase(m_thumbnails.begin() + i);
-}
+    // Keep cached thumbnails when another instance reorders the same files.
+    std::map<wxString, std::string> thumbnails;
+    for (size_t i = 0; i < GetCount(); ++i)
+        if (GetHistoryFile(i) != changed_file)
+            thumbnails.emplace(GetHistoryFile(i), std::move(m_thumbnails[i]));
 
-size_t MainFrame::FileHistory::FindFileInHistory(const wxString & file)
-{
-    return m_fileHistory.Index(file);
-}
+    while (GetCount() > 0)
+        RemoveFileFromHistory(GetCount() - 1);
+    for (size_t i = 0; i < count; ++i)
+        m_fileHistory.Add(from_u8(projects[i]));
+    AddFilesToMenu();
 
-void MainFrame::FileHistory::LoadThumbnails()
-{
-    tbb::parallel_for(tbb::blocked_range<size_t>(0, GetCount()), [this](tbb::blocked_range<size_t> range) {
-        for (size_t i = range.begin(); i < range.end(); ++i) {
-            auto thumbnail = bbs_3mf_get_thumbnail(into_u8(GetHistoryFile(i)).c_str());
-            if (!thumbnail.empty()) {
-                m_thumbnails[i] = thumbnail;
-            }
-        }
+    m_thumbnails.resize(GetCount());
+    std::vector<size_t> missing;
+    for (size_t i = 0; i < GetCount(); ++i) {
+        const auto thumbnail = thumbnails.find(GetHistoryFile(i));
+        if (thumbnail != thumbnails.end())
+            m_thumbnails[i] = std::move(thumbnail->second);
+        else
+            missing.push_back(i);
+    }
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, missing.size()), [&](const tbb::blocked_range<size_t>& range) {
+        for (size_t i = range.begin(); i < range.end(); ++i)
+            m_thumbnails[missing[i]] = bbs_3mf_get_thumbnail(into_u8(GetHistoryFile(missing[i])).c_str());
     });
-    m_load_called = true;
+    return true;
 }
 
 inline void MainFrame::FileHistory::SetMaxFiles(int max)
 {
-    m_fileMaxFiles  = max;
-    size_t numFiles = m_fileHistory.size();
-    while (numFiles > m_fileMaxFiles)
-        RemoveFileFromHistory(--numFiles);
+    m_fileMaxFiles = max;
 }
 
 void MainFrame::get_recent_projects(nlohmann::json& data, int images) {
@@ -4031,11 +4248,8 @@ static void import_listed_model(Plater *plater, const wxString &filename)
 }
 
 // Serves Recent files and My Files, which both list models as well as projects.
-void MainFrame::open_recent_project(size_t file_id, wxString const & filename)
+void MainFrame::open_recent_project(const wxString& filename)
 {
-    if (file_id == size_t(-1)) {
-        file_id = m_recent_projects.FindFileInHistory(filename);
-    }
     if (wxFileExists(filename)) {
         CallAfter([this, filename] {
             // Only a 3MF is a project. Opened as one, part.stl would become the project part.3mf beside it, which
@@ -4046,79 +4260,25 @@ void MainFrame::open_recent_project(size_t file_id, wxString const & filename)
                 m_plater->load_project(filename);
         });
     }
-    else
-    {
+    else {
         MessageDialog msg(this, _L("The project is no longer available."), _L("Error"), wxOK | wxYES_DEFAULT);
-        if (msg.ShowModal() == wxID_YES)
-        {
-            m_recent_projects.RemoveFileFromHistory(file_id);
-            std::vector<std::string> recent_projects;
-            size_t count = m_recent_projects.GetCount();
-            for (size_t i = 0; i < count; ++i)
-            {
-                recent_projects.push_back(into_u8(m_recent_projects.GetHistoryFile(i)));
-            }
-            wxGetApp().app_config->set_recent_projects(recent_projects);
-            m_webview->SendRecentList(-1);
-
-            // wcp 订阅
-            json data;
-            wxGetApp().mainframe->get_recent_projects(data, INT_MAX);
-            wxGetApp().recent_file_notify(data);
-        }
+        if (msg.ShowModal() == wxID_OK && !filename.empty())
+            remove_recent_project(filename);
     }
 }
 
-void MainFrame::sm_remove_recent_project(wxString const& filename) {
-    size_t file_id = -1;
-    if (filename.IsEmpty())
-        while (m_recent_projects.GetCount() > 0)
-            m_recent_projects.RemoveFileFromHistory(0);
-    else
-        file_id = m_recent_projects.FindFileInHistory(filename);
-
-    if (file_id != size_t(-1))
-        m_recent_projects.RemoveFileFromHistory(file_id);
-
-    std::vector<std::string> recent_projects;
-    size_t                   count = m_recent_projects.GetCount();
-    for (size_t i = 0; i < count; ++i) {
-        recent_projects.push_back(into_u8(m_recent_projects.GetHistoryFile(i)));
-    }
-    wxGetApp().app_config->set_recent_projects(recent_projects);
-
-    // wcp 订阅
-    json data;
-    wxGetApp().mainframe->get_recent_projects(data, INT_MAX);
-    wxGetApp().recent_file_notify(data);
-    
-
-}
-
-void MainFrame::remove_recent_project(size_t file_id, wxString const &filename)
+void MainFrame::remove_recent_project(const wxString& filename, bool update_home)
 {
-    if (file_id == size_t(-1)) {
-        if (filename.IsEmpty())
-            while (m_recent_projects.GetCount() > 0)
-                m_recent_projects.RemoveFileFromHistory(0);
+    const auto projects = wxGetApp().app_config->update_recent_projects([&](auto& history) {
+        if (filename.empty())
+            history.clear();
         else
-            file_id = m_recent_projects.FindFileInHistory(filename);
+            history.erase(std::remove(history.begin(), history.end(), into_u8(filename)), history.end());
+    });
+    if (projects) {
+        m_recent_projects.Replace(*projects);
+        notify_recent_projects(-1, update_home);
     }
-    if (file_id != size_t(-1))
-        m_recent_projects.RemoveFileFromHistory(file_id);
-    std::vector<std::string> recent_projects;
-    size_t count = m_recent_projects.GetCount();
-    for (size_t i = 0; i < count; ++i)
-    {
-        recent_projects.push_back(into_u8(m_recent_projects.GetHistoryFile(i)));
-    }
-    wxGetApp().app_config->set_recent_projects(recent_projects);
-    m_webview->SendRecentList(-1);
-
-    // wcp 订阅
-    json data;
-    wxGetApp().mainframe->get_recent_projects(data, INT_MAX);
-    wxGetApp().recent_file_notify(data);
 }
 
 void MainFrame::load_url(wxString url)

@@ -430,6 +430,7 @@ public:
     std::vector<size_t> load_files(const std::vector<std::string>& input_files, LoadStrategy strategy = LoadStrategy::LoadModel | LoadStrategy::LoadConfig,  bool ask_multi = false);
     // to be called on drag and drop
     bool load_files(const wxArrayString& filenames);
+    void open_external_files(const wxArrayString& filenames);
 
     const wxString& get_last_loaded_gcode() const { return m_last_loaded_gcode; }
 

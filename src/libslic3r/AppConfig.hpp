@@ -3,6 +3,8 @@
 
 #include <set>
 #include <map>
+#include <functional>
+#include <optional>
 #include <string>
 #include "nlohmann/json.hpp"
 #include <boost/algorithm/string/trim_all.hpp>
@@ -315,8 +317,8 @@ public:
 	void                set_loading_path(const std::string& path) { m_loading_path = path; }
 	std::string         loading_path() { return (m_loading_path.empty() ? config_path() : m_loading_path); }
 
-    std::vector<std::string> get_recent_projects() const;
-    void set_recent_projects(const std::vector<std::string>& recent_projects);
+    std::optional<std::vector<std::string>> update_recent_projects(
+        const std::function<void(std::vector<std::string>&)>& update = {});
 
 	void set_mouse_device(const std::string& name, double translation_speed, double translation_deadzone, float rotation_speed, float rotation_deadzone, double zoom_speed, bool swap_yz, bool invert_x, bool invert_y, bool invert_z, bool invert_yaw, bool invert_pitch, bool invert_roll);
 	std::vector<std::string> get_mouse_device_names() const;

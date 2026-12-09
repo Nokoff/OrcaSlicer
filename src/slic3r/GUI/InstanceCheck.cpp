@@ -3,6 +3,8 @@
 #include "Plater.hpp"
 #include "common_func/common_func.hpp"
 #include <boost/regex.hpp>
+#include <boost/algorithm/string/predicate.hpp>
+#include <algorithm>
 
 #ifdef _WIN32
   #include "MainFrame.hpp"
@@ -78,6 +80,16 @@ namespace instance_check_internal
 			else
 				arguments.emplace_back(token);
 		} 
+        // A shell launch containing only project paths opens those documents in
+        // the running editor. Explicit instance flags retain their CLI meaning.
+        if (!ret.should_send.has_value() && arguments.size() > 1 &&
+            std::all_of(arguments.begin() + 1, arguments.end(), [](const std::string &arg) {
+                return !arg.empty() && arg[0] != '-' && boost::algorithm::iends_with(arg, ".3mf");
+            })) {
+            for (auto it = arguments.begin() + 1; it != arguments.end(); ++it)
+                *it = boost::filesystem::absolute(*it).string();
+            ret.should_send = true;
+        }
 		ret.cl_string = escape_strings_cstyle(arguments);
 		BOOST_LOG_TRIVIAL(debug) << "single instance: " << 
             (ret.should_send.has_value() ? (*ret.should_send ? "true" : "false") : "undefined") <<
@@ -366,7 +378,12 @@ bool instance_check(int argc, char** argv, bool app_config_single_instance)
 	// get_lock() creates the lockfile therefore *cla.should_send is checked after
 	if (instance_check_internal::get_lock(lock_name + ".lock", data_dir() + "/cache/") && *cla.should_send) {
 #endif
-		instance_check_internal::send_message(cla.cl_string, lock_name);
+#ifdef _WIN32
+        if (!instance_check_internal::send_message(cla.cl_string, lock_name))
+            return false;
+#else
+        instance_check_internal::send_message(cla.cl_string, lock_name);
+#endif
 		BOOST_LOG_TRIVIAL(error) << "Instance check: Another instance found. This instance will terminate. Lock file of current running instance is located at " << data_dir() << 
 #ifdef _WIN32
 			"\\cache\\"

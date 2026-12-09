@@ -14,6 +14,9 @@
 #include <utility>
 #include <vector>
 #include <stdexcept>
+#include <cerrno>
+#include <filesystem>
+#include <fstream>
 
 #include <boost/filesystem/path.hpp>
 #include <boost/filesystem/operations.hpp>
@@ -31,6 +34,14 @@
 //FIXME replace the two following includes with <boost/md5.hpp> after it becomes mainstream.
 #include <boost/uuid/detail/md5.hpp>
 #include <boost/algorithm/hex.hpp>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
 #endif
 
 #define USE_JSON_CONFIG
@@ -1203,32 +1214,106 @@ std::string AppConfig::get_last_dir() const
     return std::string();
 }
 
-std::vector<std::string> AppConfig::get_recent_projects() const
+namespace {
+// Lock a separate file so replacing the history never replaces the lock itself.
+class RecentProjectsLock
 {
-    std::vector<std::string> ret;
-    const auto it = m_storage.find("recent_projects");
-    if (it != m_storage.end())
+public:
+    explicit RecentProjectsLock(const std::filesystem::path& path)
     {
-        for (const std::map<std::string, std::string>::value_type& item : it->second)
-        {
-            ret.push_back(item.second);
+#ifdef _WIN32
+        m_file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                             nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (m_file == INVALID_HANDLE_VALUE)
+            throw std::filesystem::filesystem_error("open recent projects lock", path,
+                                                    std::error_code(GetLastError(), std::system_category()));
+        OVERLAPPED range{};
+        if (!LockFileEx(m_file, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &range)) {
+            auto error = GetLastError();
+            CloseHandle(m_file);
+            throw std::filesystem::filesystem_error("lock recent projects", path, std::error_code(error, std::system_category()));
         }
+#else
+        m_file = ::open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+        if (m_file == -1)
+            throw std::filesystem::filesystem_error("open recent projects lock", path,
+                                                    std::error_code(errno, std::generic_category()));
+        int result;
+        do {
+            result = flock(m_file, LOCK_EX);
+        } while (result == -1 && errno == EINTR);
+        if (result == -1) {
+            auto error = errno;
+            ::close(m_file);
+            throw std::filesystem::filesystem_error("lock recent projects", path, std::error_code(error, std::generic_category()));
+        }
+#endif
     }
-    return ret;
-}
 
-void AppConfig::set_recent_projects(const std::vector<std::string>& recent_projects)
-{
-    auto it = m_storage.find("recent_projects");
-    if (it == m_storage.end())
-        it = m_storage.insert(std::map<std::string, std::map<std::string, std::string>>::value_type("recent_projects", std::map<std::string, std::string>())).first;
-
-    it->second.clear();
-    for (unsigned int i = 0; i < (unsigned int)recent_projects.size(); ++i)
+    ~RecentProjectsLock()
     {
-        auto n = std::to_string(i + 1);
-        if (n.length() == 1) n = "0" + n;
-        it->second[n] = recent_projects[i];
+#ifdef _WIN32
+        OVERLAPPED range{};
+        UnlockFileEx(m_file, 0, 1, 0, &range);
+        CloseHandle(m_file);
+#else
+        ::close(m_file);
+#endif
+    }
+
+    RecentProjectsLock(const RecentProjectsLock&) = delete;
+    RecentProjectsLock& operator=(const RecentProjectsLock&) = delete;
+
+private:
+#ifdef _WIN32
+    HANDLE m_file;
+#else
+    int m_file;
+#endif
+};
+} // namespace
+
+std::optional<std::vector<std::string>> AppConfig::update_recent_projects(
+    const std::function<void(std::vector<std::string>&)>& update)
+{
+    try {
+        const auto directory = std::filesystem::u8path(data_dir());
+        const auto path = directory / "recent-projects.json";
+        const RecentProjectsLock lock(directory / "recent-projects.lock");
+        std::vector<std::string> projects;
+        const bool has_shared_history = std::filesystem::exists(path);
+        if (has_shared_history) {
+            std::ifstream input(path, std::ios::binary);
+            projects = json::parse(input).get<std::vector<std::string>>();
+        } else if (const auto legacy = m_storage.find("recent_projects"); legacy != m_storage.end()) {
+            // The legacy keys are decimal indexes, including indexes beyond two digits.
+            std::map<unsigned long, std::string> ordered;
+            for (const auto& [index, project] : legacy->second) {
+                if (index.find_first_not_of("0123456789") == std::string::npos && !index.empty() && index.size() <= 5)
+                    ordered.emplace(std::stoul(index), project);
+            }
+            for (const auto& [index, project] : ordered)
+                projects.push_back(project);
+        }
+
+        if (update) {
+            const auto previous = projects;
+            update(projects);
+            if (!has_shared_history || projects != previous) {
+                auto temporary = path;
+                temporary += ".tmp";
+                std::ofstream output;
+                output.exceptions(std::ios::failbit | std::ios::badbit);
+                output.open(temporary, std::ios::binary | std::ios::trunc);
+                output << json(projects);
+                output.close();
+                std::filesystem::rename(temporary, path);
+            }
+        }
+        return projects;
+    } catch (const std::exception& error) {
+        BOOST_LOG_TRIVIAL(error) << "Unable to access recent projects: " << error.what();
+        return std::nullopt;
     }
 }
 

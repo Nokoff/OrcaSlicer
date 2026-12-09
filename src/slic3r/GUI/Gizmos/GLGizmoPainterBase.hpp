@@ -126,7 +126,7 @@ class TriangleSelectorPatch : public TriangleSelectorGUI {
 public:
     explicit TriangleSelectorPatch(const TriangleMesh& mesh, const std::vector<ColorRGBA> ebt_colors, float edge_limit = 0.6f, bool /*use_render_chunks*/ = false)
         : TriangleSelectorGUI(mesh, edge_limit), m_ebt_colors(ebt_colors) {}
-    ~TriangleSelectorPatch() override { release_geometry(); }
+    ~TriangleSelectorPatch() override { release_geometry(); release_base_surface(); }
 
     // Render current selection. Transformation matrices are supposed
     // to be already set.
@@ -218,6 +218,14 @@ private:
     // Leaf triangles per chunk, for the render statistics overlay.
     std::vector<size_t>     m_chunk_leaf_counts;
     bool                    m_render_wireframe = false;
+
+    // Orca: the unsplit original mesh, drawn just behind the painted triangles. Splitting a
+    // triangle leaves its unsplit neighbour with T-junctions, which rasterise as pixel cracks.
+    // Without this the far side of the model shows through them as specks of an unrelated colour.
+    unsigned int            m_base_VBO_id      = 0;
+    size_t                  m_base_vertex_count = 0;
+    void                    render_base_surface(GLShaderProgram& shader);
+    void                    release_base_surface();
 
     void on_triangle_painted(int facet_idx) override;
     void update_render_chunk(size_t chunk_idx);

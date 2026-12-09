@@ -4485,6 +4485,7 @@ std::string GUI_App::handle_web_request(std::string cmd)
             else if (command_str.compare("get_recent_projects") == 0) {
                 if (mainframe) {
                     if (mainframe->m_webview) {
+                        mainframe->refresh_recent_projects();
                         mainframe->m_webview->SendRecentList(INT_MAX);
                     }
                 }
@@ -4728,17 +4729,17 @@ void GUI_App::request_open_project(std::string project_id)
     else if (boost::algorithm::starts_with(project_id, "http"))
         ;
     else
-        CallAfter([this, project_id] { mainframe->open_recent_project(-1, wxString::FromUTF8(project_id)); });
+        CallAfter([this, project_id] { mainframe->open_recent_project(wxString::FromUTF8(project_id)); });
 }
 
 void GUI_App::sm_request_remove_project(std::string project_id)
 {
-    mainframe->sm_remove_recent_project(wxString::FromUTF8(project_id));
+    mainframe->remove_recent_project(wxString::FromUTF8(project_id), false);
 }
 
 void GUI_App::request_remove_project(std::string project_id)
 {
-    mainframe->remove_recent_project(-1, wxString::FromUTF8(project_id));
+    mainframe->remove_recent_project(wxString::FromUTF8(project_id));
 }
 
 void GUI_App::handle_http_error(unsigned int status, std::string body)
@@ -7257,19 +7258,6 @@ void GUI_App::MacOpenURL(const wxString& url)
 // wxWidgets override to get an event on open files.
 void GUI_App::MacOpenFiles(const wxArrayString &fileNames)
 {
-    bool single_instance = app_config->get("app", "single_instance") == "true";
-    if (m_post_initialized && !single_instance) {
-        bool has3mf = false;
-        std::vector<wxString> names;
-        for (auto & n : fileNames) {
-            has3mf |= n.EndsWith(".3mf");
-            names.push_back(n);
-        }
-        if (has3mf) {
-            start_new_slicer(names);
-            return;
-        }
-    }
     std::vector<std::string> files;
     std::vector<wxString>    gcode_files;
     std::vector<wxString>    non_gcode_files;
@@ -7299,7 +7287,7 @@ void GUI_App::MacOpenFiles(const wxArrayString &fileNames)
                 for (size_t i = 0; i < non_gcode_files.size(); ++i) {
                     input_files.push_back(non_gcode_files[i]);
                 }
-                this->plater()->load_files(input_files);
+                this->plater()->open_external_files(input_files);
             } else {
                 for (size_t i = 0; i < files.size(); ++i) {
                     this->init_params->input_files.emplace_back(files[i]);
