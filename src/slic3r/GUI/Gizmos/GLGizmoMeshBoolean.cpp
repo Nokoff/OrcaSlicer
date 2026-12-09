@@ -239,7 +239,12 @@ bool GLGizmoMeshBoolean::on_mouse(const wxMouseEvent &mouse_event)
             return true;
         }
         if (mouse_event.LeftDClick() && !control_down) {
-            gizmo_event(SLAGizmoEventType::LeftDown, mouse_pos, false, false, false);
+            // The first click of the double-click already placed this corner.
+            // Only add one if the pointer moved well away from it, otherwise
+            // the jitter between the two clicks leaves a sliver edge.
+            m_polygon_press_active = false;
+            if ((mouse_pos - m_polygon_points.back()).squaredNorm() > 100.0)
+                gizmo_event(SLAGizmoEventType::LeftDown, mouse_pos, false, false, false);
             finish_polygon(true);
             return true;
         }
@@ -293,6 +298,7 @@ bool GLGizmoMeshBoolean::on_is_activable() const
 
 void GLGizmoMeshBoolean::on_render()
 {
+    update_busy_cursor();
     if (m_parent.get_selection().get_object_idx() < 0) {
         if (m_section_clipper_owned && m_c)
             m_c->object_clipper()->release();
@@ -336,7 +342,9 @@ void GLGizmoMeshBoolean::on_render()
     };
     refresh_volume_index(m_src);
     refresh_volume_index(m_tool);
-    if (poll_preview_work())
+    const bool applied = poll_preview_work();
+    update_busy_cursor();
+    if (applied)
         return;
     const int instance_idx = m_parent.get_selection().get_instance_idx();
     if (instance_idx < 0 || size_t(instance_idx) >= mo->instances.size())
@@ -409,7 +417,17 @@ void GLGizmoMeshBoolean::on_set_state()
         m_operation_mode = MeshBooleanOperation::Undef;
         m_selecting_state = MeshBooleanSelectingState::Undef;
         wxGetApp().notification_manager()->close_plater_warning_notification(warning_text);
+        update_busy_cursor();
     }
+}
+
+void GLGizmoMeshBoolean::update_busy_cursor()
+{
+    const bool busy = m_state == EState::On && m_preview_work != nullptr;
+    if (busy == m_busy_cursor)
+        return;
+    m_busy_cursor = busy;
+    m_parent.set_cursor(busy ? GLCanvas3D::Wait : GLCanvas3D::Standard);
 }
 
 CommonGizmosDataID GLGizmoMeshBoolean::on_get_requirements() const
@@ -866,6 +884,7 @@ bool GLGizmoMeshBoolean::create_preview(const std::string& operation, bool delet
         wxGetApp().notification_manager()->push_plater_warning_notification(warning_text);
         return false;
     }
+    update_busy_cursor();
     m_parent.set_as_dirty();
     m_parent.request_extra_frame();
     return true;
@@ -1106,11 +1125,16 @@ TriangleMesh GLGizmoMeshBoolean::make_polygon_cutter_mesh() const
         return {};
 
     // Use an upward screen Y axis so the front cap has outward-facing winding.
+    // Drop corners within a few pixels of the previous one (double-click
+    // jitter, or a final click on the first corner to close the outline).
     Polygon outline;
-    for (const Vec2d& point : m_polygon_points)
-        outline.points.emplace_back(std::lround(point.x()), std::lround(viewport[3] - point.y()));
-    if (outline.points.size() > 3 &&
-        (m_polygon_points.front() - m_polygon_points.back()).squaredNorm() <= 16.0)
+    for (const Vec2d& point : m_polygon_points) {
+        const Point p(std::lround(point.x()), std::lround(viewport[3] - point.y()));
+        if (outline.points.empty() || (p - outline.points.back()).cast<double>().squaredNorm() > 36.0)
+            outline.points.push_back(p);
+    }
+    while (outline.points.size() > 3 &&
+           (outline.points.front() - outline.points.back()).cast<double>().squaredNorm() <= 36.0)
         outline.points.pop_back();
     if (!outline.is_valid() || std::abs(outline.area()) <= 1.0)
         return {};

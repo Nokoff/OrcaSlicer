@@ -6958,6 +6958,7 @@ void GLCanvas3D::set_cursor(ECursorType type)
         {
         case Standard: { m_canvas->SetCursor(*wxSTANDARD_CURSOR); break; }
         case Cross: { m_canvas->SetCursor(*wxCROSS_CURSOR); break; }
+        case Wait: { m_canvas->SetCursor(*wxHOURGLASS_CURSOR); break; }
         }
 
         m_cursor_type = type;

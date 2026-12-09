@@ -231,6 +231,9 @@ private:
                         std::vector<PreviewFacetData> surfaces);
     bool poll_preview_work();
     void cancel_preview_work();
+    // Shows a wait cursor over the canvas while a cut is computing.
+    void update_busy_cursor();
+    bool m_busy_cursor = false;
     // Starts the worker for work unless another one is still running; returns false only if no thread could be created.
     bool start_preview_work(const std::shared_ptr<PreviewWork>& work);
     bool preview_is_current() const;

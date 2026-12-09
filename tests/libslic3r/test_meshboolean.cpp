@@ -162,6 +162,102 @@ TEST_CASE("MCUT can subtract from solids joined only along an edge", "[MeshBoole
     CHECK(its_num_open_edges(result.mesh.its) == 0);
 }
 
+TEST_CASE("MCUT subtracts from a target with holes in its surface", "[MeshBoolean]")
+{
+    TriangleMesh target = make_sphere(10., 2. * PI / 48.);
+    const size_t original_faces = target.its.indices.size();
+    // Punch scattered single-triangle holes plus two larger patches, one in the
+    // kept part and one in the part the cutter removes.
+    indexed_triangle_set holed = target.its;
+    holed.indices.clear();
+    for (size_t face = 0; face < target.its.indices.size(); ++face) {
+        const auto& f = target.its.indices[face];
+        const Vec3f centroid = (target.its.vertices[f[0]] + target.its.vertices[f[1]] + target.its.vertices[f[2]]) / 3.f;
+        const bool in_patch = (centroid - Vec3f(10.f, 0.f, -1.f)).norm() < 3.f || (centroid - Vec3f(0.f, 0.f, 10.f)).norm() < 3.f;
+        if (face % 97 != 13 && !in_patch)
+            holed.indices.push_back(f);
+    }
+    target = TriangleMesh(std::move(holed));
+    REQUIRE(its_num_open_edges(target.its) > 0);
+
+    TriangleMesh cutter = make_cube(30., 30., 30.);
+    cutter.translate(Vec3f(-15.f, -15.f, 3.f));
+
+    MeshBoolean::mcut::BooleanResult result;
+    REQUIRE(MeshBoolean::mcut::make_boolean(target, cutter, result, "A_NOT_B"));
+    REQUIRE_FALSE(result.mesh.empty());
+    REQUIRE(result.source_faces.size() == result.mesh.its.indices.size());
+    REQUIRE(result.source_face_ids.size() == result.mesh.its.indices.size());
+    CHECK(result.mesh.bounding_box().max.z() < 3.01);
+    CHECK(result.mesh.bounding_box().max.x() > 9.f);
+    CHECK(its_num_open_edges(result.mesh.its) == 0);
+    for (size_t face = 0; face < result.source_faces.size(); ++face)
+        if (result.source_face_ids[face] != MeshBoolean::mcut::no_source_face)
+            CHECK(result.source_face_ids[face] < original_faces);
+}
+
+TEST_CASE("MCUT keeps a target part the cutter misses even when their bounds overlap", "[MeshBoolean]")
+{
+    TriangleMesh target = make_sphere(10., 2. * PI / 48.);
+    // Sits in the corner of the sphere's bounding box without touching the sphere.
+    TriangleMesh cutter = make_cube(3., 3., 3.);
+    cutter.translate(Vec3f(7.f, 7.f, 7.f));
+    MeshBoolean::mcut::BooleanResult result;
+    REQUIRE(MeshBoolean::mcut::make_boolean(target, cutter, result, "A_NOT_B"));
+    REQUIRE_FALSE(result.mesh.empty());
+    CHECK_THAT(result.mesh.volume(), WithinRel(target.volume(), 0.001));
+
+    REQUIRE(MeshBoolean::mcut::make_boolean(target, cutter, result, "INTERSECTION"));
+    CHECK(result.mesh.empty());
+}
+
+TEST_CASE("MCUT keeps untouched target parts while cutting another part", "[MeshBoolean]")
+{
+    TriangleMesh target = make_sphere(10., 2. * PI / 48.);
+    TriangleMesh far_part = make_cube(4., 4., 4.);
+    far_part.translate(Vec3f(30.f, -2.f, -2.f));
+    target.merge(far_part);
+    // Spans both parts' bounds in X but only intersects the sphere.
+    TriangleMesh cutter = make_cube(40., 4., 4.);
+    cutter.translate(Vec3f(0.f, 10.f, -2.f));
+    cutter.merge([] { TriangleMesh m = make_cube(4., 30., 30.); m.translate(Vec3f(-2.f, -15.f, 3.f)); return m; }());
+    MeshBoolean::mcut::BooleanResult result;
+    REQUIRE(MeshBoolean::mcut::make_boolean(target, cutter, result, "A_NOT_B"));
+    REQUIRE_FALSE(result.mesh.empty());
+    CHECK(result.mesh.bounding_box().max.x() > 33.f);
+    CHECK(result.mesh.volume() < target.volume());
+}
+
+TEST_CASE("MCUT ignores collapsed faces and zero-volume debris in the target", "[MeshBoolean]")
+{
+    TriangleMesh target = make_sphere(10., 2. * PI / 48.);
+    const size_t solid_faces = target.its.indices.size();
+    // Collapsed faces that reuse existing edges make those edges look 4-way shared.
+    const auto first = target.its.indices.front();
+    target.its.indices.emplace_back(first[0], first[0], first[1]);
+    target.its.indices.emplace_back(first[1], first[0], first[0]);
+    // A loose single-triangle sliver and a double-sided sheet with no volume.
+    const int base = int(target.its.vertices.size());
+    target.its.vertices.emplace_back(20.f, 0.f, 0.f);
+    target.its.vertices.emplace_back(21.f, 0.f, 0.f);
+    target.its.vertices.emplace_back(20.f, 1.f, 0.f);
+    target.its.indices.emplace_back(base, base + 1, base + 2);
+    target.its.indices.emplace_back(base, base + 2, base + 1);
+    target.its.indices.emplace_back(base, base, base + 1);
+    TriangleMesh cutter = make_cube(30., 30., 30.);
+    cutter.translate(Vec3f(-15.f, -15.f, 3.f));
+
+    MeshBoolean::mcut::BooleanResult result;
+    REQUIRE(MeshBoolean::mcut::make_boolean(target, cutter, result, "A_NOT_B"));
+    REQUIRE_FALSE(result.mesh.empty());
+    CHECK(result.mesh.bounding_box().max.z() < 3.01);
+    CHECK(result.mesh.bounding_box().max.x() < 10.01);
+    CHECK(its_num_open_edges(result.mesh.its) == 0);
+    for (size_t face = 0; face < result.source_faces.size(); ++face)
+        if (result.source_faces[face])
+            CHECK(result.source_face_ids[face] < solid_faces);
+}
+
 TEST_CASE("MCUT reports subtracting the complete target as a valid empty result", "[MeshBoolean]")
 {
     TriangleMesh target = make_cube(10., 10., 10.);
@@ -565,3 +661,4 @@ TEST_CASE("MCUT retains provenance for primitive cutters at fine feature sizes",
         }
     }
 }
+

@@ -12,6 +12,8 @@
 #include <array>
 #include <limits>
 #include <map>
+#include <optional>
+#include <unordered_map>
 #include <numeric>
 #include <tuple>
 #include <utility>
@@ -723,6 +725,52 @@ MCAPI_ATTR void MCAPI_CALL mcDebugOutput(McDebugSource source,
 }
 
 
+// Ray-parity test for whether `mesh` (closed, triangulated) encloses the
+// sample points of `probe`. Several samples and skewed rays vote, so a sample
+// lying on a surface or a ray grazing an edge does not decide the answer.
+static bool mcut_mesh_inside(const McutMesh& probe, const McutMesh& mesh)
+{
+    const size_t probe_vertices = probe.vertexCoordsArray.size() / 3;
+    const size_t triangles = mesh.faceIndicesArray.size() / 3;
+    if (probe_vertices == 0 || triangles == 0 || mesh.faceIndicesArray.size() != 3 * mesh.faceSizesArray.size())
+        return false;
+    auto vertex = [](const McutMesh& m, size_t i) {
+        return Vec3d(m.vertexCoordsArray[3 * i], m.vertexCoordsArray[3 * i + 1], m.vertexCoordsArray[3 * i + 2]);
+    };
+    const Vec3d directions[] = { Vec3d(0.5772, 0.5774, 0.5776).normalized(), Vec3d(-0.3127, 0.8091, -0.4975).normalized(),
+                                 Vec3d(0.7211, -0.2357, -0.6516).normalized() };
+    const size_t samples = std::min<size_t>(probe_vertices, 5);
+    int inside_votes = 0, votes = 0;
+    for (size_t s = 0; s < samples; ++s) {
+        const Vec3d origin = vertex(probe, s * probe_vertices / samples);
+        for (const Vec3d& dir : directions) {
+            size_t hits = 0;
+            for (size_t t = 0; t < triangles; ++t) {
+                const Vec3d a = vertex(mesh, mesh.faceIndicesArray[3 * t]);
+                const Vec3d e1 = vertex(mesh, mesh.faceIndicesArray[3 * t + 1]) - a;
+                const Vec3d e2 = vertex(mesh, mesh.faceIndicesArray[3 * t + 2]) - a;
+                const Vec3d p = dir.cross(e2);
+                const double det = e1.dot(p);
+                if (std::abs(det) < 1e-12)
+                    continue;
+                const Vec3d tv = origin - a;
+                const double u = tv.dot(p) / det;
+                if (u < 0. || u > 1.)
+                    continue;
+                const Vec3d q = tv.cross(e1);
+                const double v = dir.dot(q) / det;
+                if (v < 0. || u + v > 1.)
+                    continue;
+                if (e2.dot(q) / det > 1e-9)
+                    ++hits;
+            }
+            inside_votes += hits % 2;
+            ++votes;
+        }
+    }
+    return 2 * inside_votes > votes;
+}
+
 bool do_boolean_single(McutMesh &srcMesh, const McutMesh &cutMesh, const std::string &boolean_opts)
 {
     // create context
@@ -794,11 +842,39 @@ bool do_boolean_single(McutMesh &srcMesh, const McutMesh &cutMesh, const std::st
         return false;
     }
     if (numConnComps == 0) {
-        if (boolean_opts == "UNION")
-            merge_mcut_meshes(srcMesh, cutMesh);
-        else
-            srcMesh = McutMesh{}; // Valid empty result: the operation removed/intersected everything.
+        // No fragments. If MCUT found an intersection (seams) it failed to seal
+        // the cut, which is an error, not an empty result.
+        uint32_t numSeams = 0;
+        if (mcGetConnectedComponents(context, MC_CONNECTED_COMPONENT_TYPE_SEAM, 0, NULL, &numSeams) != MC_NO_ERROR || numSeams != 0) {
+            BOOST_LOG_TRIVIAL(debug) << "MCUT produced seams but no fragments; the cut could not be sealed";
+            mcReleaseContext(context);
+            return false;
+        }
         mcReleaseContext(context);
+        // The surfaces do not meet, so one mesh is inside the other or they are disjoint.
+        const bool src_in_cut = mcut_mesh_inside(srcMesh, cutMesh);
+        const bool cut_in_src = !src_in_cut && mcut_mesh_inside(cutMesh, srcMesh);
+        if (boolean_opts == "A_NOT_B") {
+            if (src_in_cut)
+                srcMesh = McutMesh{};
+            // Otherwise the cutter misses this part (or sits wholly inside it, which
+            // would leave a sealed void MCUT cannot produce): keep it unchanged.
+        } else if (boolean_opts == "INTERSECTION") {
+            if (cut_in_src)
+                srcMesh = cutMesh;
+            else if (!src_in_cut)
+                srcMesh = McutMesh{};
+        } else if (boolean_opts == "UNION") {
+            if (src_in_cut)
+                srcMesh = cutMesh;
+            else if (!cut_in_src)
+                merge_mcut_meshes(srcMesh, cutMesh);
+        } else { // B_NOT_A
+            if (cut_in_src)
+                srcMesh = McutMesh{};
+            else
+                srcMesh = cutMesh;
+        }
         return true;
     }
 
@@ -1203,9 +1279,176 @@ static bool prepare_difference_source(const indexed_triangle_set& source, McutMe
     return true;
 }
 
-bool make_boolean(const TriangleMesh& src_mesh, const TriangleMesh& cut_mesh, BooleanResult& result, const std::string& boolean_opts)
+// MCUT cannot seal a cut through a surface with holes (open edges), which
+// scanned and AI-generated models often have. Cap every boundary loop so the
+// input is closed. New faces are appended after the original ones, so face
+// IDs below the original count still refer to the caller's mesh.
+static bool close_open_boundaries(indexed_triangle_set& its)
+{
+    auto key = [](int a, int b) { return (uint64_t(uint32_t(a)) << 32) | uint32_t(b); };
+    std::unordered_map<uint64_t, int> half_edges;
+    half_edges.reserve(its.indices.size() * 3);
+    for (const auto& face : its.indices)
+        for (int side = 0; side < 3; ++side)
+            ++half_edges[key(face[side], face[(side + 1) % 3])];
+
+    // Boundary half-edges have no opposite twin. Index them by start vertex.
+    std::multimap<int, int> boundary;
+    for (const auto& [edge, count] : half_edges) {
+        const int a = int(uint32_t(edge >> 32)), b = int(uint32_t(edge));
+        if (a != b && half_edges.find(key(b, a)) == half_edges.end())
+            for (int i = 0; i < count; ++i)
+                boundary.emplace(a, b);
+    }
+    if (boundary.empty())
+        return false;
+
+    auto cap = [&its](const std::vector<int>& loop) {
+        // The cap uses each boundary edge reversed, so its normals agree with the surface.
+        if (loop.size() == 3) {
+            its.indices.emplace_back(loop[0], loop[2], loop[1]);
+            return;
+        }
+        Vec3d centroid = Vec3d::Zero();
+        for (int v : loop)
+            centroid += its.vertices[v].cast<double>();
+        centroid /= double(loop.size());
+        const int center = int(its.vertices.size());
+        its.vertices.emplace_back(centroid.cast<float>());
+        for (size_t i = 0; i < loop.size(); ++i)
+            its.indices.emplace_back(loop[(i + 1) % loop.size()], loop[i], center);
+    };
+
+    bool changed = false;
+    while (!boundary.empty()) {
+        // Walk boundary half-edges. Holes that touch at a vertex share it, so
+        // whenever the walk returns to a vertex already on the path, split off
+        // that simple loop and cap it on its own.
+        std::vector<int> path;
+        std::unordered_map<int, size_t> position;
+        auto it = boundary.begin();
+        int current = it->first;
+        while (it != boundary.end()) {
+            position[current] = path.size();
+            path.push_back(current);
+            current = it->second;
+            boundary.erase(it);
+            if (auto seen = position.find(current); seen != position.end()) {
+                std::vector<int> loop(path.begin() + seen->second, path.end());
+                for (int v : loop)
+                    position.erase(v);
+                path.resize(seen->second);
+                if (loop.size() >= 3) {
+                    cap(loop);
+                    changed = true;
+                }
+                if (path.empty())
+                    break;
+            }
+            it = boundary.find(current);
+        }
+    }
+    return changed;
+}
+
+// Drop faces that cannot bound a volume: faces with a repeated vertex (zero
+// area, and they make neighbouring edges look non-manifold) and exact
+// duplicate faces with opposite winding (zero-thickness sheets). `face_ids`
+// tracks each remaining face's original index.
+static bool remove_degenerate_faces(indexed_triangle_set& its, std::vector<size_t>& face_ids)
+{
+    std::vector<bool> discard(its.indices.size(), false);
+    bool changed = false;
+    using FaceKey = std::array<int, 3>;
+    std::vector<std::pair<FaceKey, size_t>> sorted;
+    sorted.reserve(its.indices.size());
+    for (size_t i = 0; i < its.indices.size(); ++i) {
+        const auto& f = its.indices[i];
+        if (f[0] == f[1] || f[1] == f[2] || f[2] == f[0]) {
+            discard[i] = changed = true;
+            continue;
+        }
+        FaceKey key{f[0], f[1], f[2]};
+        std::sort(key.begin(), key.end());
+        sorted.emplace_back(key, i);
+    }
+    std::sort(sorted.begin(), sorted.end());
+    auto parity = [&its](size_t id) {
+        const auto& f = its.indices[id];
+        return (f[0] < f[1]) ^ (f[1] < f[2]) ^ (f[2] < f[0]);
+    };
+    for (size_t i = 0; i < sorted.size();) {
+        size_t end = i + 1;
+        while (end < sorted.size() && sorted[end].first == sorted[i].first)
+            ++end;
+        // Cancel opposite-winding pairs; a same-winding copy is a plain duplicate.
+        std::vector<size_t> pos, neg;
+        for (size_t j = i; j < end; ++j)
+            (parity(sorted[j].second) ? pos : neg).push_back(sorted[j].second);
+        const size_t pairs = std::min(pos.size(), neg.size());
+        for (size_t j = 0; j < pairs; ++j)
+            discard[pos[j]] = discard[neg[j]] = changed = true;
+        // Of any unpaired copies, keep one.
+        for (size_t j = pairs + 1; j < pos.size(); ++j)
+            discard[pos[j]] = changed = true;
+        for (size_t j = pairs + 1; j < neg.size(); ++j)
+            discard[neg[j]] = changed = true;
+        i = end;
+    }
+    if (!changed)
+        return false;
+    size_t out = 0;
+    for (size_t i = 0; i < its.indices.size(); ++i)
+        if (!discard[i]) {
+            its.indices[out] = its.indices[i];
+            face_ids[out] = face_ids[i];
+            ++out;
+        }
+    its.indices.resize(out);
+    face_ids.resize(out);
+    return true;
+}
+
+// Make a boolean input as close to a closed manifold as cheaply possible.
+// Returns false if the mesh was already clean (and leaves the outputs empty).
+static bool prepare_boolean_input(const indexed_triangle_set& in, indexed_triangle_set& out, std::vector<size_t>& face_ids)
+{
+    out = in;
+    face_ids.resize(in.indices.size());
+    std::iota(face_ids.begin(), face_ids.end(), size_t(0));
+    bool changed = remove_degenerate_faces(out, face_ids);
+    if (its_num_open_edges(out) > 0 && close_open_boundaries(out)) {
+        // Hole caps have no original face.
+        face_ids.resize(out.indices.size(), no_source_face);
+        changed = true;
+    }
+    if (!changed) {
+        out = indexed_triangle_set{};
+        face_ids.clear();
+    }
+    return changed;
+}
+
+bool make_boolean(const TriangleMesh& src_mesh_in, const TriangleMesh& cut_mesh_in, BooleanResult& result, const std::string& boolean_opts)
 {
     result = BooleanResult{};
+    std::optional<TriangleMesh> clean_src, clean_cut;
+    std::vector<size_t> src_ids, cut_ids;
+    {
+        indexed_triangle_set its;
+        if (prepare_boolean_input(src_mesh_in.its, its, src_ids))
+            clean_src.emplace(std::move(its));
+    }
+    {
+        indexed_triangle_set its;
+        if (prepare_boolean_input(cut_mesh_in.its, its, cut_ids))
+            clean_cut.emplace(std::move(its));
+    }
+    const TriangleMesh& src_mesh = clean_src ? *clean_src : src_mesh_in;
+    const TriangleMesh& cut_mesh = clean_cut ? *clean_cut : cut_mesh_in;
+    if (src_mesh.empty() && !src_mesh_in.empty() && boolean_opts != "UNION" && boolean_opts != "B_NOT_A")
+        return true; // Nothing but degenerate faces: an empty result.
+
     if (boolean_opts == "A_NOT_B" && subtracts_entire_source(src_mesh, cut_mesh))
         return true;
     McutMesh srcMesh, cutMesh;
@@ -1213,13 +1456,22 @@ bool make_boolean(const TriangleMesh& src_mesh, const TriangleMesh& cut_mesh, Bo
     triangle_mesh_to_mcut(cut_mesh, cutMesh);
     srcMesh.source_faces.assign(srcMesh.faceSizesArray.size(), 1);
     cutMesh.source_faces.assign(cutMesh.faceSizesArray.size(), 0);
-    srcMesh.source_face_ids.resize(srcMesh.faceSizesArray.size());
-    std::iota(srcMesh.source_face_ids.begin(), srcMesh.source_face_ids.end(), size_t(0));
+    if (clean_src) {
+        srcMesh.source_face_ids = src_ids;
+    } else {
+        srcMesh.source_face_ids.resize(srcMesh.faceSizesArray.size());
+        std::iota(srcMesh.source_face_ids.begin(), srcMesh.source_face_ids.end(), size_t(0));
+    }
     cutMesh.source_face_ids.assign(cutMesh.faceSizesArray.size(), no_source_face);
     if (boolean_opts == "A_NOT_B") {
         McutMesh repaired;
-        if (prepare_difference_source(src_mesh.its, repaired))
+        if (prepare_difference_source(src_mesh.its, repaired)) {
+            // Its face IDs index src_mesh; map them back to the caller's faces.
+            if (clean_src)
+                for (size_t& id : repaired.source_face_ids)
+                    id = src_ids[id];
             srcMesh = std::move(repaired);
+        }
     }
     if (!do_boolean(srcMesh, cutMesh, boolean_opts)) {
         result.failure = BooleanFailure::OperationFailed;
