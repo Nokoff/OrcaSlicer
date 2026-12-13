@@ -77,6 +77,7 @@ static const std::map<const wchar_t, std::string> font_icons = {
     {ImGui::VisibleIcon            , "im_visible"                    }, //ORCA
     {ImGui::HiddenIcon             , "im_hidden"                     }, //ORCA
     {ImGui::SphereButtonIcon       , "toolbar_modifier_sphere"       },
+    {ImGui::PolygonButtonIcon      , "polygon_paint"                 },
     // dark mode icon
     {ImGui::MinimalizeDarkButton       , "notification_minimalize_dark"       },
     {ImGui::MinimalizeHoverDarkButton  , "notification_minimalize_hover_dark" },
@@ -95,6 +96,7 @@ static const std::map<const wchar_t, std::string> font_icons = {
     {ImGui::MagicFillButtonDarkIcon    , "magic_fill_dark"                   },
     {ImGui::DeepHeightRangeDarkIcon    , "height_range_deep_dark"            },
     {ImGui::SphereButtonDarkIcon       , "toolbar_modifier_sphere_dark"       },
+    {ImGui::PolygonButtonDarkIcon      , "polygon_paint_dark"                 },
 
     {ImGui::TextSearchIcon             , "im_text_search"             },
     {ImGui::TextSearchCloseIcon        , "im_text_search_close"       },

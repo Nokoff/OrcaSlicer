@@ -325,7 +325,7 @@ void GLGizmoMmuSegmentation::render_painter_gizmo()
 
     m_c->object_clipper()->render_cut();
     m_c->instances_hider()->render_cut();
-    if (m_current_tool != PolygonTool)
+    if (m_current_tool != ImGui::PolygonButtonIcon)
         render_cursor();
     render_collab_cursors();
 
@@ -335,7 +335,7 @@ void GLGizmoMmuSegmentation::render_painter_gizmo()
 bool GLGizmoMmuSegmentation::gizmo_event(SLAGizmoEventType action, const Vec2d& mouse_position,
                                          bool shift_down, bool alt_down, bool control_down)
 {
-    if (m_current_tool != PolygonTool)
+    if (m_current_tool != ImGui::PolygonButtonIcon)
         return GLGizmoPainterBase::gizmo_event(action, mouse_position, shift_down, alt_down, control_down);
     if (action != SLAGizmoEventType::Escape || m_polygon_points.empty())
         return false;
@@ -346,7 +346,7 @@ bool GLGizmoMmuSegmentation::gizmo_event(SLAGizmoEventType action, const Vec2d& 
 
 bool GLGizmoMmuSegmentation::on_mouse(const wxMouseEvent& event)
 {
-    if (m_current_tool != PolygonTool)
+    if (m_current_tool != ImGui::PolygonButtonIcon)
         return GLGizmoPainterBase::on_mouse(event);
 
     if (event.RightDown() && !m_polygon_points.empty()) {
@@ -632,8 +632,8 @@ void GLGizmoMmuSegmentation::on_render_input_window(float x, float y, float bott
     window_width = std::max(window_width, buttons_width);
     window_width = std::max(window_width, auto_paint_width);
     window_width = std::max(window_width, max_filament_items_per_line * filament_item_width + +m_imgui->scaled(0.5f));
-    // The row of tool buttons: eight tools, spaced the way the button loop below places them.
-    window_width = std::max(window_width, 8.f * (empty_button_width + m_imgui->scaled(1.75f)) + m_imgui->scaled(1.5f));
+    // The row of tool buttons: nine tools, spaced the way the button loop below places them.
+    window_width = std::max(window_width, 9.f * (empty_button_width + m_imgui->scaled(1.75f)) + m_imgui->scaled(1.5f));
 
     const float sliders_width = m_imgui->scaled(7.0f);
     const float drag_left_width = ImGui::GetStyle().WindowPadding.x + sliders_width - space_size;
@@ -909,17 +909,17 @@ void GLGizmoMmuSegmentation::on_render_input_window(float x, float y, float bott
 
     m_imgui->text(m_desc.at("tool_type"));
 
-    std::array<wchar_t, 8> tool_ids;
-    tool_ids = {ImGui::CircleButtonIcon, ImGui::SphereButtonIcon, ImGui::TriangleButtonIcon, ImGui::HeightRangeIcon,
+    std::array<wchar_t, 9> tool_ids;
+    tool_ids = {ImGui::CircleButtonIcon, ImGui::SphereButtonIcon, ImGui::TriangleButtonIcon, ImGui::PolygonButtonIcon, ImGui::HeightRangeIcon,
                 ImGui::DeepHeightRangeIcon, ImGui::FillButtonIcon, ImGui::MagicFillButtonIcon, ImGui::GapFillIcon};
-    std::array<wchar_t, 8> icons;
+    std::array<wchar_t, 9> icons;
     if (m_is_dark_mode)
-        icons = {ImGui::CircleButtonDarkIcon, ImGui::SphereButtonDarkIcon, ImGui::TriangleButtonDarkIcon, ImGui::HeightRangeDarkIcon,
+        icons = {ImGui::CircleButtonDarkIcon, ImGui::SphereButtonDarkIcon, ImGui::TriangleButtonDarkIcon, ImGui::PolygonButtonDarkIcon, ImGui::HeightRangeDarkIcon,
                  ImGui::DeepHeightRangeDarkIcon, ImGui::FillButtonDarkIcon, ImGui::MagicFillButtonDarkIcon, ImGui::GapFillDarkIcon};
     else
-        icons = {ImGui::CircleButtonIcon, ImGui::SphereButtonIcon, ImGui::TriangleButtonIcon, ImGui::HeightRangeIcon,
+        icons = {ImGui::CircleButtonIcon, ImGui::SphereButtonIcon, ImGui::TriangleButtonIcon, ImGui::PolygonButtonIcon, ImGui::HeightRangeIcon,
                  ImGui::DeepHeightRangeIcon, ImGui::FillButtonIcon, ImGui::MagicFillButtonIcon, ImGui::GapFillIcon};
-    std::array<wxString, 8> tool_tips = {_L("Circle"), _L("Sphere"), _L("Triangle"), _L("Height Range"), m_desc.at("deep_height_range"),
+    std::array<wxString, 9> tool_tips = {_L("Circle"), _L("Sphere"), _L("Triangle"), _L("Polygon"), _L("Height Range"), m_desc.at("deep_height_range"),
                                          _L("Fill"), m_desc.at("tool_magic_fill"), _L("Gap Fill")};
     for (int i = 0; i < tool_ids.size(); i++) {
         std::string  str_label = std::string("");
@@ -961,14 +961,10 @@ void GLGizmoMmuSegmentation::on_render_input_window(float x, float y, float bott
 
     ImGui::Dummy(ImVec2(0.0f, ImGui::GetFontSize() * 0.1));
 
-    if (m_imgui->button(_L("Polygon")) && m_current_tool != PolygonTool) {
-        FinishPaintingInteraction();
-        m_current_tool = PolygonTool;
-    }
     if (m_current_tool != old_tool)
         this->tool_changed(old_tool, m_current_tool);
 
-    if (m_current_tool == PolygonTool) {
+    if (m_current_tool == ImGui::PolygonButtonIcon) {
         m_imgui->text(_L("Click corners. Double-click to paint. Esc or right-click to cancel."));
         if (!m_polygon_points.empty()) {
             ImDrawList* draw = ImGui::GetForegroundDrawList();

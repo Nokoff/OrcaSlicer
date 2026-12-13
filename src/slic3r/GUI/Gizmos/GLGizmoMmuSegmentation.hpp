@@ -104,7 +104,6 @@ protected:
     void on_set_state() override;
     bool on_mouse(const wxMouseEvent& event) override;
     std::vector<Vec2d> m_polygon_points;
-    static constexpr wchar_t PolygonTool = 0;
 
     EnforcerBlockerType get_left_button_state_type() const override
     {
