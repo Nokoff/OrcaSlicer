@@ -661,6 +661,8 @@ public:
     /// @param start_plate_index First plate index to check.
     /// @return Plate index if found; otherwise -1.
     int find_next_sliceable_plate_for_slice_all(int start_plate_index);
+    // Put the filament chosen in Preferences into every filament slot.
+    void apply_default_filament();
     /// Sync notification state with current filament temp mixing status.
     /// Returns true if slicing is allowed, false if high/low temperature mixing blocks slicing.
     bool sync_filament_temp_mixing_notification();

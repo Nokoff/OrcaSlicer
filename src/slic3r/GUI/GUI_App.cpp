@@ -1094,6 +1094,10 @@ void GUI_App::post_init()
     m_open_method = "double_click";
     bool switch_to_3d = false;
 
+    // Before any command line file, so plain models and the empty plate get it too.
+    if (is_editor())
+        plater()->apply_default_filament();
+
     if (!this->init_params->input_files.empty()) {
 
         BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << boost::format(", init with input files, size %1%, input_gcode %2%")
