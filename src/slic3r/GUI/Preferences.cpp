@@ -8,6 +8,7 @@
 #include "slic3r/Utils/Spoolman.hpp"
 #include "I18N.hpp"
 #include "libslic3r/AppConfig.hpp"
+#include "libslic3r/PresetBundle.hpp"
 #include <wx/language.h>
 #include <wx/notebook.h>
 #include "Notebook.hpp"
@@ -1326,6 +1327,23 @@ wxWindow* PreferencesDialog::create_general_page()
     std::vector<string> projectLoadSettingsConfigOptions = { OPTION_PROJECT_LOAD_BEHAVIOUR_LOAD_ALL, OPTION_PROJECT_LOAD_BEHAVIOUR_ASK_WHEN_RELEVANT, OPTION_PROJECT_LOAD_BEHAVIOUR_ALWAYS_ASK, OPTION_PROJECT_LOAD_BEHAVIOUR_LOAD_GEOMETRY };
     auto item_project_load_behaviour = create_item_combobox(_L("Load Behaviour"), page, _L("Should printer/filament/process settings be loaded when opening a .3mf?"), SETTING_PROJECT_LOAD_BEHAVIOUR, projectLoadSettingsBehaviourOptions, projectLoadSettingsConfigOptions);
 
+    std::vector<wxString>    filament_labels = {_L("Use the file's filaments")};
+    std::vector<std::string> filament_names  = {""};
+    for (const Preset &preset : wxGetApp().preset_bundle->filaments.get_presets())
+        if (preset.is_visible && !preset.is_default && !preset.is_project_embedded) {
+            filament_labels.push_back(from_u8(preset.name));
+            filament_names.push_back(preset.name);
+        }
+    // Keep a saved choice listed even if its preset is currently hidden or gone.
+    const std::string default_filament = app_config->get(SETTING_DEFAULT_FILAMENT);
+    if (std::find(filament_names.begin(), filament_names.end(), default_filament) == filament_names.end()) {
+        filament_labels.push_back(from_u8(default_filament));
+        filament_names.push_back(default_filament);
+    }
+    auto item_default_filament = create_item_combobox(_L("Default filament"), page,
+        _L("Used for every filament slot when you open a project or start a new one."),
+        SETTING_DEFAULT_FILAMENT, filament_labels, filament_names);
+
     auto item_max_recent_count = create_item_input(_L("Maximum recent files"), "", page, _L("Maximum count of recent files"), "max_recent_count", [](wxString value) {
         long max = 0;
         if (value.ToLong(&max))
@@ -1445,6 +1463,7 @@ wxWindow* PreferencesDialog::create_general_page()
     // item_region->GetItem(size_t(2))->GetWindow()->Bind(wxEVT_COMBOBOX, update_modelmall);
     sizer_page->Add(title_project, 0, wxTOP| wxEXPAND, FromDIP(20));
     sizer_page->Add(item_project_load_behaviour, 0, wxTOP, FromDIP(3));
+    sizer_page->Add(item_default_filament, 0, wxTOP, FromDIP(3));
     sizer_page->Add(item_max_recent_count, 0, wxTOP, FromDIP(3));
     sizer_page->Add(item_recent_models, 0, wxTOP, FromDIP(3));
     sizer_page->Add(item_save_choise, 0, wxTOP, FromDIP(3));

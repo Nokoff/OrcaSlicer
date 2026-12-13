@@ -21,6 +21,8 @@ using namespace nlohmann;
 #define ENV_PRODUCT_HOST	"3"
 
 #define SETTING_PROJECT_LOAD_BEHAVIOUR "project_load_behaviour"
+// Filament preset applied to every slot on file open and new project. Empty: keep the file's own.
+#define SETTING_DEFAULT_FILAMENT "default_filament_preset"
 #define OPTION_PROJECT_LOAD_BEHAVIOUR_LOAD_ALL "load_all"
 #define OPTION_PROJECT_LOAD_BEHAVIOUR_ASK_WHEN_RELEVANT "ask_when_relevant"
 #define OPTION_PROJECT_LOAD_BEHAVIOUR_ALWAYS_ASK "always_ask"

@@ -12649,6 +12649,9 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
                             // BBS: add preset combo box re-active logic
                             // currently found only needs re-active here
                             wxGetApp().load_current_presets(false, false);
+                            // A crash-recovery restore must bring back exactly what was being edited.
+                            if (!(strategy & LoadStrategy::Restore))
+                                q->apply_default_filament();
                             // Some preset-tab refresh paths rebuild printer/filament UI from the
                             // active presets but do not preserve the mixed manager instance.
                             // Rebuild it explicitly from project_config before clamping object IDs.
@@ -18479,6 +18482,8 @@ int Plater::new_project(bool skip_confirm, bool silent, const wxString& project_
     //get_partplate_list().update_slice_context_to_current_plate(p->background_process);
     //p->preview->update_gcode_result(p->partplate_list.get_current_slice_result());
     reset(transfer_preset_changes);
+    if (!transfer_preset_changes)
+        apply_default_filament();
     reset_project_dirty_after_save();
     reset_project_dirty_initial_presets();
     wxGetApp().update_saved_preset_from_current_preset();
@@ -18586,22 +18591,16 @@ void Plater::load_project(wxString const& filename2,
         show_error(this, _L("File not found") + ": " + from_path(path));
         return;
     }
-    if (open_document && !previous.empty()) {
-        if (wxFileName(previous).SameAs(wxFileName(filename)))
-            return;
-        if (!frame->suspend_project())
-            return;
+    if (open_document && !previous.empty() && wxFileName(previous).SameAs(wxFileName(filename)))
+        return;
+    auto check = [](bool saved) {
+        return saved || wxGetApp().check_and_save_current_preset_changes(_L("Load project"), _L("Some presets are modified."));
+    };
+    if (external)
         model().set_backup_path("");
-    } else {
-        auto check = [](bool saved) {
-            return saved || wxGetApp().check_and_save_current_preset_changes(_L("Load project"), _L("Some presets are modified."));
-        };
-        if (external)
-            model().set_backup_path("");
-        else if (close_with_confirm(check) == wxID_CANCEL)
-            return;
-        frame->remove_project_draft(previous);
-    }
+    else if (close_with_confirm(check) == wxID_CANCEL)
+        return;
+    frame->remove_project_draft(previous);
     if (Collab::CollabSessionManager::scene_locked())
         Collab::CollabSessionManager::stop();
     m_only_gcode = false;
@@ -23668,6 +23667,32 @@ int Plater::find_next_sliceable_plate_for_slice_all(int start_plate_index)
     }
 
     return -1;
+}
+
+void Plater::apply_default_filament()
+{
+    const std::string name = wxGetApp().app_config->get(SETTING_DEFAULT_FILAMENT);
+    PresetBundle     &bundle = *wxGetApp().preset_bundle;
+    if (name.empty() || bundle.printers.get_edited_preset().printer_technology() != ptFFF)
+        return;
+
+    const Preset *preset = bundle.filaments.find_preset(name, false);
+    // The chosen preset may belong to another printer or nozzle. Use its sibling for this one.
+    if (preset != nullptr && !preset->is_compatible)
+        preset = bundle.filaments.find_preset(bundle.filaments.get_preset_name_by_alias(preset->alias), false);
+    if (preset == nullptr || !preset->is_compatible) {
+        get_notification_manager()->push_notification(
+            into_u8(wxString::Format(_L("The default filament \"%s\" is not available for this printer. The current filaments were kept."),
+                                     from_u8(name))));
+        return;
+    }
+
+    const std::string chosen = preset->name;
+    std::fill(bundle.filament_presets.begin(), bundle.filament_presets.end(), chosen);
+    bundle.filaments.select_preset_by_name(chosen, true);
+    wxGetApp().load_current_presets(false, false);
+    bundle.update_multi_material_filament_presets();
+    on_filaments_change(bundle.filament_presets.size());
 }
 
 bool Plater::sync_filament_temp_mixing_notification()
