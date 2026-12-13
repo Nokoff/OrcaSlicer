@@ -18586,22 +18586,16 @@ void Plater::load_project(wxString const& filename2,
         show_error(this, _L("File not found") + ": " + from_path(path));
         return;
     }
-    if (open_document && !previous.empty()) {
-        if (wxFileName(previous).SameAs(wxFileName(filename)))
-            return;
-        if (!frame->suspend_project())
-            return;
+    if (open_document && !previous.empty() && wxFileName(previous).SameAs(wxFileName(filename)))
+        return;
+    auto check = [](bool saved) {
+        return saved || wxGetApp().check_and_save_current_preset_changes(_L("Load project"), _L("Some presets are modified."));
+    };
+    if (external)
         model().set_backup_path("");
-    } else {
-        auto check = [](bool saved) {
-            return saved || wxGetApp().check_and_save_current_preset_changes(_L("Load project"), _L("Some presets are modified."));
-        };
-        if (external)
-            model().set_backup_path("");
-        else if (close_with_confirm(check) == wxID_CANCEL)
-            return;
-        frame->remove_project_draft(previous);
-    }
+    else if (close_with_confirm(check) == wxID_CANCEL)
+        return;
+    frame->remove_project_draft(previous);
     if (Collab::CollabSessionManager::scene_locked())
         Collab::CollabSessionManager::stop();
     m_only_gcode = false;

@@ -38,7 +38,7 @@
 
 class Notebook;
 class wxBookCtrlBase;
-class wxNotebook;
+class wxAuiNotebook;
 class wxProgressDialog;
 
 namespace Slic3r {
@@ -113,9 +113,10 @@ class MainFrame : public DPIFrame
         wxString draft;
     };
     std::vector<ProjectTab> m_projects;
-    wxNotebook *m_project_tabs = nullptr;
+    wxAuiNotebook *m_project_tabs = nullptr;
     int find_project_tab(const wxString &filename) const;
     void refresh_project_tabs();
+    bool close_project_tab(int index);
     bool confirm_project_draft(const ProjectTab &tab);
 
     size_t      m_last_selected_tab;
@@ -266,7 +267,6 @@ public:
     void        update_title();
     void remember_project(const wxString &filename);
     void remove_project_draft(const wxString &filename);
-    bool suspend_project();
     wxString project_draft(const wxString &filename) const;
     void        set_max_recent_count(int max);
 

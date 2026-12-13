@@ -2,11 +2,7 @@
 
 #include <wx/panel.h>
 #include <wx/wfstream.h>
-#include <wx/notebook.h>
-#ifdef __WXMSW__
-#include <wx/dcclient.h>
-#include <commctrl.h>
-#endif
+#include <wx/aui/auibook.h>
 #include <wx/listbook.h>
 #include <wx/simplebook.h>
 #include <wx/icon.h>
@@ -469,43 +465,12 @@ DPIFrame(NULL, wxID_ANY, "", wxDefaultPosition, wxDefaultSize, BORDERLESS_FRAME_
 
 
     auto *navigation_header = m_tabpanel->GetBtnsListCtrl();
-    m_project_tabs = new wxNotebook(navigation_header, wxID_ANY);
-#ifdef __WXMSW__
-    // Windows paints native notebook headers with system colours even when
-    // the application has its own dark theme. Keep native layout and hit testing.
-    m_project_tabs->Bind(wxEVT_PAINT, [this](wxPaintEvent &event) {
-        if (!wxGetApp().dark_mode()) {
-            event.Skip();
-            return;
-        }
-        wxPaintDC dc(m_project_tabs);
-        dc.SetBackground(wxBrush(StateColor::darkModeColorFor("#FFFFFF")));
-        dc.Clear();
-        dc.SetFont(m_project_tabs->GetFont());
-        dc.SetTextForeground(StateColor::darkModeColorFor("#262E30"));
-        dc.SetPen(*wxTRANSPARENT_PEN);
-        for (size_t i = 0; i < m_project_tabs->GetPageCount(); ++i) {
-            RECT bounds;
-            if (!TabCtrl_GetItemRect(m_project_tabs->GetHWND(), i, &bounds))
-                continue;
-            const wxRect rect(bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top);
-            const bool selected = int(i) == m_project_tabs->GetSelection();
-            wxDCClipper clip(dc, rect);
-            dc.SetBrush(wxBrush(StateColor::darkModeColorFor(selected ? "#DFDFDF" : "#F8F8F8")));
-            dc.DrawRectangle(rect);
-            dc.DrawLabel(m_project_tabs->GetPageText(i), rect, wxALIGN_CENTER);
-            if (selected) {
-                const int height = m_project_tabs->FromDIP(m_project_tabs->HasFocus() ? 3 : 2);
-                dc.SetBrush(wxBrush(StateColor::darkModeColorFor("#1F8EEA")));
-                dc.DrawRectangle(rect.x, rect.GetBottom() + 1 - height, rect.width, height);
-            }
-        }
-    });
-#endif
+    m_project_tabs = new wxAuiNotebook(navigation_header, wxID_ANY, wxDefaultPosition, wxDefaultSize,
+                                       wxAUI_NB_DEFAULT_STYLE | wxAUI_NB_CLOSE_ON_ALL_TABS);
     m_project_tabs->SetMinSize(wxSize(-1, FromDIP(32)));
     navigation_header->GetSizer()->Add(m_project_tabs, 0, wxEXPAND);
     m_project_tabs->Hide();
-    m_project_tabs->Bind(wxEVT_NOTEBOOK_PAGE_CHANGED, [this](wxBookCtrlEvent &event) {
+    m_project_tabs->Bind(wxEVT_AUINOTEBOOK_PAGE_CHANGED, [this](wxAuiNotebookEvent &event) {
         const int next = event.GetSelection();
         // On Windows only PAGE_CHANGED reliably identifies the requested tab.
         // Keep the selection on the current project until loading succeeds.
@@ -520,6 +485,10 @@ DPIFrame(NULL, wxID_ANY, "", wxDefaultPosition, wxDefaultSize, BORDERLESS_FRAME_
             });
         }
     });
+    m_project_tabs->Bind(wxEVT_AUINOTEBOOK_PAGE_CLOSE, [this](wxAuiNotebookEvent &event) {
+        event.Veto();
+        close_project_tab(event.GetSelection());
+    });
     m_project_tabs->Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent &event) {
         const int index = m_project_tabs->HitTest(event.GetPosition());
         if (index == wxNOT_FOUND || index != m_project_tabs->GetSelection() ||
@@ -532,26 +501,9 @@ DPIFrame(NULL, wxID_ANY, "", wxDefaultPosition, wxDefaultSize, BORDERLESS_FRAME_
     });
     m_project_tabs->Bind(wxEVT_MIDDLE_UP, [this](wxMouseEvent &event) {
         const int index = m_project_tabs->HitTest(event.GetPosition());
-        if (index == wxNOT_FOUND || !can_open_project())
-            return;
-        const wxString closing = m_projects[index].filename;
-        if (index == find_project_tab(m_plater->get_project_filename(".3mf"))) {
-            if (m_projects.size() < 2 || m_plater->get_view3D_canvas3D()->get_gizmos_manager().is_in_editing_mode(true))
-                return;
-            const wxString next = m_projects[index == 0 ? 1 : index - 1].filename;
-            m_plater->load_project(next, "<loadall>");
-            if (find_project_tab(m_plater->get_project_filename(".3mf")) != find_project_tab(next))
-                return;
-        }
-        if (!confirm_project_draft(m_projects[index]))
-            return;
-        remove_project_draft(closing);
-        m_projects.erase(m_projects.begin() + index);
-        wxEventBlocker block(m_project_tabs, wxEVT_NOTEBOOK_PAGE_CHANGED);
-        m_project_tabs->DeletePage(index);
-        refresh_project_tabs();
+        close_project_tab(index);
     });
-    m_project_tabs->SetToolTip(_L("Middle-click a project tab to close it."));
+    m_project_tabs->SetToolTip(_L("Click the close button or middle-click a project tab to close it."));
     sizer->Add(m_main_sizer, 1, wxEXPAND);
     SetSizerAndFit(sizer);
     // initialize layout from config
@@ -1233,6 +1185,29 @@ int MainFrame::find_project_tab(const wxString &filename) const
     return wxNOT_FOUND;
 }
 
+bool MainFrame::close_project_tab(int index)
+{
+    if (index < 0 || size_t(index) >= m_projects.size() || !can_open_project())
+        return false;
+    const wxString closing = m_projects[index].filename;
+    if (index == find_project_tab(m_plater->get_project_filename(".3mf"))) {
+        if (m_projects.size() < 2 || m_plater->get_view3D_canvas3D()->get_gizmos_manager().is_in_editing_mode(true))
+            return false;
+        const wxString next = m_projects[index == 0 ? 1 : index - 1].filename;
+        m_plater->load_project(next, "<loadall>");
+        if (find_project_tab(m_plater->get_project_filename(".3mf")) != find_project_tab(next))
+            return false;
+    }
+    if (!confirm_project_draft(m_projects[index]))
+        return false;
+    remove_project_draft(closing);
+    m_projects.erase(m_projects.begin() + index);
+    wxEventBlocker block(m_project_tabs, wxEVT_AUINOTEBOOK_PAGE_CHANGED);
+    m_project_tabs->DeletePage(index);
+    refresh_project_tabs();
+    return true;
+}
+
 void MainFrame::refresh_project_tabs()
 {
     if (!m_project_tabs)
@@ -1259,7 +1234,7 @@ void MainFrame::remember_project(const wxString &filename)
         return;
     if (find_project_tab(filename) == wxNOT_FOUND) {
         m_projects.push_back({filename, {}});
-        wxEventBlocker block(m_project_tabs, wxEVT_NOTEBOOK_PAGE_CHANGED);
+        wxEventBlocker block(m_project_tabs, wxEVT_AUINOTEBOOK_PAGE_CHANGED);
         auto *page = new wxPanel(m_project_tabs);
         wxGetApp().UpdateDarkUI(page);
         m_project_tabs->AddPage(page, wxFileName(filename).GetFullName());
@@ -1280,36 +1255,6 @@ void MainFrame::remove_project_draft(const wxString &filename)
         wxRemoveFile(m_projects[index].draft);
         m_projects[index].draft.clear();
     }
-}
-
-bool MainFrame::suspend_project()
-{
-    const wxString filename = m_plater->get_project_filename(".3mf");
-    remember_project(filename);
-    const int index = find_project_tab(filename);
-    if (index == wxNOT_FOUND)
-        return false;
-    if (m_projects[index].draft.empty() && !m_plater->is_project_dirty() && m_plater->up_to_date(false, false))
-        return true;
-    namespace fs = boost::filesystem;
-    boost::system::error_code error;
-    const auto directory = fs::temp_directory_path(error);
-    if (error) {
-        wxMessageBox(_L("Could not access the temporary folder for project tabs."), _L("Project tabs"), wxOK, this);
-        return false;
-    }
-    const auto draft = directory / fs::unique_path("snapmaker-project-%%%%-%%%%-%%%%.3mf");
-    if (m_plater->export_3mf(draft, SaveStrategy::Silence | SaveStrategy::SplitModel | SaveStrategy::ShareMesh |
-                             SaveStrategy::FullPathSources) < 0) {
-        boost::system::error_code ignored;
-        fs::remove(draft, ignored);
-        wxMessageBox(_L("Could not preserve the current project. The tab switch was cancelled."), _L("Project tabs"), wxOK, this);
-        return false;
-    }
-    remove_project_draft(filename);
-    m_projects[index].draft = from_u8(draft.string());
-    refresh_project_tabs();
-    return true;
 }
 
 bool MainFrame::confirm_project_draft(const ProjectTab &tab)
