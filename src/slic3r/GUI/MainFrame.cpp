@@ -3,6 +3,9 @@
 #include <wx/panel.h>
 #include <wx/wfstream.h>
 #include <wx/aui/auibook.h>
+#include <wx/aui/tabart.h>
+#include <wx/dcclient.h>
+#include <wx/graphics.h>
 #include <wx/listbook.h>
 #include <wx/simplebook.h>
 #include <wx/icon.h>
@@ -124,6 +127,186 @@ static bool IsTextEntryFocused()
 
     return false;
 }
+
+/**
+ * @brief Paints project tabs as separate raised cards on a darker strip.
+ *
+ * Each tab gets a rounded border and a soft drop shadow, with a gap to its
+ * neighbours; the active tab is brighter and carries an accent bar on top.
+ * The close cross gets a round hover target that turns red.
+ */
+class ProjectTabArt : public wxAuiGenericTabArt
+{
+public:
+    wxAuiTabArt *Clone() override { return new ProjectTabArt(*this); }
+
+    void DrawBorder(wxDC &, wxWindow *, const wxRect &) override {}
+
+    void DrawBackground(wxDC &dc, wxWindow *wnd, const wxRect &rect) override
+    {
+        const Palette p = palette();
+        dc.SetPen(*wxTRANSPARENT_PEN);
+        dc.SetBrush(wxBrush(p.strip));
+        dc.DrawRectangle(rect.x - 1, rect.y - 1, rect.width + 2, rect.height + 2);
+        dc.SetPen(wxPen(p.divider, wnd->FromDIP(1)));
+        dc.DrawLine(rect.x, rect.GetBottom(), rect.GetRight() + 1, rect.GetBottom());
+    }
+
+    wxSize GetTabSize(wxDC &dc, wxWindow *wnd, const wxString &caption, const wxBitmap &bitmap, bool active,
+                      int close_button_state, int *x_extent) override
+    {
+        dc.SetFont(active ? m_selectedFont : m_measuringFont);
+        wxCoord text_w = 0, text_h = 0, tmp = 0;
+        dc.GetTextExtent(caption, &text_w, &tmp);
+        dc.GetTextExtent(wxT("ABCDEFXj"), &tmp, &text_h);
+
+        int width = text_w + 2 * wnd->FromDIP(PAD_X);
+        if (close_button_state != wxAUI_BUTTON_STATE_HIDDEN)
+            width += wnd->FromDIP(CLOSE_SIZE + CLOSE_GAP);
+        if (bitmap.IsOk())
+            width += bitmap.GetScaledWidth() + wnd->FromDIP(4);
+        if (m_flags & wxAUI_NB_TAB_FIXED_WIDTH)
+            width = m_fixedTabWidth;
+
+        const int height = text_h + wnd->FromDIP(PAD_Y * 2 + MARGIN_TOP + MARGIN_BOTTOM);
+        *x_extent = width + wnd->FromDIP(GAP);
+        return wxSize(width, height);
+    }
+
+    void DrawTab(wxDC &dc, wxWindow *wnd, const wxAuiNotebookPage &page, const wxRect &in_rect, int close_button_state,
+                 wxRect *out_tab_rect, wxRect *out_button_rect, int *x_extent) override
+    {
+        const Palette p = palette();
+        const bool active = page.active;
+        const bool show_close = close_button_state != wxAUI_BUTTON_STATE_HIDDEN;
+
+        wxCoord width = 0;
+        {
+            wxSize s = GetTabSize(dc, wnd, page.caption, page.bitmap, active, close_button_state, x_extent);
+            width = s.x;
+        }
+
+        const int top    = in_rect.y + wnd->FromDIP(MARGIN_TOP);
+        const int bottom = in_rect.GetBottom() - wnd->FromDIP(MARGIN_BOTTOM);
+        wxRect tab(in_rect.x, top, width, bottom - top + 1);
+        *out_tab_rect = tab;
+
+        const wxRect clip_rect(in_rect.x, in_rect.y, std::min(width + wnd->FromDIP(GAP), in_rect.width), in_rect.height);
+        wxDCClipper clip(dc, clip_rect);
+
+        std::unique_ptr<wxGraphicsContext> gc(wxGraphicsContext::CreateFromUnknownDC(dc));
+        if (!gc) {
+            wxAuiGenericTabArt::DrawTab(dc, wnd, page, in_rect, close_button_state, out_tab_rect, out_button_rect, x_extent);
+            return;
+        }
+        gc->SetAntialiasMode(wxANTIALIAS_DEFAULT);
+        gc->Clip(clip_rect.x, clip_rect.y, clip_rect.width, clip_rect.height);
+
+        const double radius = wnd->FromDIP(5);
+        const double x = tab.x + 0.5, y = tab.y + 0.5, w = tab.width - 1, h = tab.height - 1;
+
+        // Soft drop shadow: a few offset layers, fading out.
+        gc->SetPen(*wxTRANSPARENT_PEN);
+        const int shadow_layers = active ? 3 : 2;
+        for (int i = shadow_layers; i >= 1; --i) {
+            const unsigned char alpha = (unsigned char) (p.shadow_alpha / i);
+            gc->SetBrush(wxBrush(wxColour(0, 0, 0, alpha)));
+            const double d = wnd->FromDIP(i);
+            gc->DrawRoundedRectangle(x - d * 0.5, y + d, w + d, h, radius + d * 0.5);
+        }
+
+        // Card body and border.
+        wxColour fill = active ? p.tab_active : (page.hover ? p.tab_hover : p.tab);
+        gc->SetBrush(wxBrush(fill));
+        gc->SetPen(wxPen(active ? p.border_active : p.border, wnd->FromDIP(1)));
+        gc->DrawRoundedRectangle(x, y, w, h, radius);
+
+        // Accent bar along the top of the active tab.
+        if (active) {
+            const double bar = wnd->FromDIP(3);
+            gc->Clip(x, y, w, bar);
+            gc->SetPen(*wxTRANSPARENT_PEN);
+            gc->SetBrush(wxBrush(p.accent));
+            gc->DrawRoundedRectangle(x, y, w, h, radius);
+            gc->ResetClip();
+            gc->Clip(clip_rect.x, clip_rect.y, clip_rect.width, clip_rect.height);
+        }
+
+        // Bitmap and caption.
+        int text_x = tab.x + wnd->FromDIP(PAD_X);
+        if (page.bitmap.IsOk()) {
+            gc->DrawBitmap(page.bitmap, text_x, tab.y + (tab.height - page.bitmap.GetScaledHeight()) / 2,
+                           page.bitmap.GetScaledWidth(), page.bitmap.GetScaledHeight());
+            text_x += page.bitmap.GetScaledWidth() + wnd->FromDIP(4);
+        }
+        const int close_size = wnd->FromDIP(CLOSE_SIZE);
+        const int text_right = tab.x + tab.width - wnd->FromDIP(PAD_X) - (show_close ? close_size + wnd->FromDIP(CLOSE_GAP) : 0);
+
+        // Close button: a cross with a round hover target.
+        if (show_close) {
+            const int bx = tab.GetRight() - wnd->FromDIP(PAD_X - 4) - close_size;
+            const int by = tab.y + (tab.height - close_size) / 2;
+            const wxRect button(bx, by, close_size, close_size);
+            const bool hover   = (close_button_state & wxAUI_BUTTON_STATE_HOVER) != 0;
+            const bool pressed = (close_button_state & wxAUI_BUTTON_STATE_PRESSED) != 0;
+
+            if (hover || pressed) {
+                gc->SetPen(*wxTRANSPARENT_PEN);
+                gc->SetBrush(wxBrush(pressed ? p.close_pressed : p.close_hover));
+                gc->DrawEllipse(bx, by, close_size, close_size);
+            }
+
+            const double inset = close_size * 0.32;
+            wxColour cross = (hover || pressed) ? *wxWHITE : (active ? p.text_active : p.close_idle);
+            wxPen pen(cross, wnd->FromDIP(2) * 0.75);
+            pen.SetCap(wxCAP_ROUND);
+            gc->SetPen(pen);
+            gc->StrokeLine(bx + inset, by + inset, bx + close_size - inset, by + close_size - inset);
+            gc->StrokeLine(bx + close_size - inset, by + inset, bx + inset, by + close_size - inset);
+
+            *out_button_rect = button;
+        }
+
+        // Caption last, with the DC that measured it, so it fits exactly and keeps ClearType.
+        gc.reset();
+        const wxFont &font = active ? m_selectedFont : m_normalFont;
+        dc.SetFont(font);
+        const wxString caption = wxControl::Ellipsize(page.caption, dc, wxELLIPSIZE_END, std::max(0, text_right - text_x));
+        const wxSize extent = dc.GetTextExtent(caption);
+        dc.SetTextForeground(active ? p.text_active : p.text);
+        dc.SetBackgroundMode(wxBRUSHSTYLE_TRANSPARENT);
+        dc.DrawText(caption, text_x, tab.y + (tab.height - extent.y) / 2);
+    }
+
+private:
+    static constexpr int PAD_X         = 12;
+    static constexpr int PAD_Y         = 6;
+    static constexpr int GAP           = 4;
+    static constexpr int MARGIN_TOP    = 5;
+    static constexpr int MARGIN_BOTTOM = 4;
+    static constexpr int CLOSE_SIZE    = 16;
+    static constexpr int CLOSE_GAP     = 6;
+
+    struct Palette
+    {
+        wxColour strip, divider, tab, tab_hover, tab_active, border, border_active;
+        wxColour text, text_active, accent, close_idle, close_hover, close_pressed;
+        unsigned char shadow_alpha;
+    };
+
+    static Palette palette()
+    {
+        if (wxGetApp().dark_mode())
+            return {wxColour(30, 31, 34),    wxColour(12, 12, 14),    wxColour(46, 48, 52),    wxColour(62, 66, 72),
+                    wxColour(68, 72, 78),    wxColour(78, 82, 88),    wxColour(110, 116, 124), wxColour(170, 174, 180),
+                    wxColour(245, 245, 245), wxColour(0, 150, 136),   wxColour(140, 144, 150), wxColour(229, 72, 77),
+                    wxColour(190, 50, 55),   110};
+        return {wxColour(226, 228, 232), wxColour(196, 199, 204), wxColour(238, 240, 243), wxColour(250, 251, 252),
+                wxColour(255, 255, 255), wxColour(190, 194, 200), wxColour(160, 165, 172), wxColour(85, 90, 98),
+                wxColour(20, 22, 25),    wxColour(0, 150, 136),   wxColour(120, 125, 132), wxColour(229, 72, 77),
+                wxColour(190, 50, 55),   45};
+    }
+};
 
 /**
  * @brief Checks whether the Fit Camera shortcut must be passed through.
@@ -467,7 +650,8 @@ DPIFrame(NULL, wxID_ANY, "", wxDefaultPosition, wxDefaultSize, BORDERLESS_FRAME_
     auto *navigation_header = m_tabpanel->GetBtnsListCtrl();
     m_project_tabs = new wxAuiNotebook(navigation_header, wxID_ANY, wxDefaultPosition, wxDefaultSize,
                                        wxAUI_NB_DEFAULT_STYLE | wxAUI_NB_CLOSE_ON_ALL_TABS);
-    m_project_tabs->SetMinSize(wxSize(-1, FromDIP(32)));
+    m_project_tabs->SetArtProvider(new ProjectTabArt());
+    m_project_tabs->SetMinSize(wxSize(-1, FromDIP(38)));
     navigation_header->GetSizer()->Add(m_project_tabs, 0, wxEXPAND);
     m_project_tabs->Hide();
     m_project_tabs->Bind(wxEVT_AUINOTEBOOK_PAGE_CHANGED, [this](wxAuiNotebookEvent &event) {
