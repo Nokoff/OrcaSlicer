@@ -4616,26 +4616,34 @@ std::set<int> PartPlateList::get_extruders(bool conside_custom_gcode) const
 //select plate
 int PartPlateList::select_plate(int index)
 {
-	const std::lock_guard<std::mutex> local_lock(m_plates_mutex);
 	if (m_plate_list.empty() || index >= m_plate_list.size()) {
 		return -1;
 	}
 
-        const int old_plate_index = m_current_plate;
-
 	// BBS: erase unnecessary snapshot
+	// Taken before locking: the snapshot updates the UI, which can repaint the
+	// canvas and re-enter render(), and m_plates_mutex is not recursive.
 	if (get_curr_plate_index() != index && m_intialized) {
 		if (m_plater)
 			m_plater->take_snapshot("select partplate!");
 	}
 
-	std::vector<PartPlate *>::iterator it = m_plate_list.begin();
-	for (it = m_plate_list.begin(); it != m_plate_list.end(); it++) {
-		(*it)->set_unselected();
-	}
+	int old_plate_index;
+	{
+		// UI calls below stay outside this lock for the same reason.
+		const std::lock_guard<std::mutex> local_lock(m_plates_mutex);
+		if (m_plate_list.empty() || index >= m_plate_list.size()) {
+			return -1;
+		}
 
-	m_current_plate = index;
-	m_plate_list[m_current_plate]->set_selected();
+		old_plate_index = m_current_plate;
+
+		for (PartPlate *plate : m_plate_list)
+			plate->set_unselected();
+
+		m_current_plate = index;
+		m_plate_list[m_current_plate]->set_selected();
+	}
         if (old_plate_index != m_current_plate && wxGetApp().plater())
             wxGetApp().plater()->notify_filament_usage_changed();
 

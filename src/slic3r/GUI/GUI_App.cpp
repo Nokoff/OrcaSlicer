@@ -998,6 +998,69 @@ void GUI_App::log_version_info()
     flush_logs();
 }
 
+#ifdef _WIN32
+// Records the stack of the last C++ throw on the UI thread, so an exception
+// that reaches generic_exception_handle() can be logged with its throw site
+// (by then the stack has already unwound).
+#include <dbghelp.h>
+#pragma comment(lib, "dbghelp.lib")
+namespace {
+constexpr USHORT kThrowTraceDepth = 48;
+void*            g_last_throw_frames[kThrowTraceDepth];
+USHORT           g_last_throw_count = 0;
+DWORD            g_ui_thread_id     = 0;
+
+LONG WINAPI record_cpp_throw(PEXCEPTION_POINTERS ep)
+{
+    const EXCEPTION_RECORD* rec = ep->ExceptionRecord;
+    // 0xE06D7363 = MSVC C++ throw. A bare `throw;` rethrow carries no object
+    // (parameter 1 is null): skip it, so the original throw site is kept.
+    if (rec->ExceptionCode == 0xE06D7363 && GetCurrentThreadId() == g_ui_thread_id &&
+        rec->NumberParameters >= 3 && rec->ExceptionInformation[1] != 0)
+        g_last_throw_count = CaptureStackBackTrace(0, kThrowTraceDepth, g_last_throw_frames, nullptr);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+void log_last_throw_trace()
+{
+    if (g_last_throw_count == 0)
+        return;
+    HANDLE process = GetCurrentProcess();
+    static bool sym_ready = false;
+    if (!sym_ready) {
+        SymSetOptions(SymGetOptions() | SYMOPT_LOAD_LINES | SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS);
+        SymInitialize(process, nullptr, TRUE); // fails harmlessly if already initialized
+        sym_ready = true;
+    }
+    BOOST_LOG_TRIVIAL(error) << "Throw site of the uncaught exception:";
+    alignas(SYMBOL_INFO) char buf[sizeof(SYMBOL_INFO) + MAX_SYM_NAME];
+    for (USHORT i = 0; i < g_last_throw_count; ++i) {
+        DWORD64 addr = DWORD64(g_last_throw_frames[i]);
+        auto*   sym  = reinterpret_cast<SYMBOL_INFO*>(buf);
+        sym->SizeOfStruct = sizeof(SYMBOL_INFO);
+        sym->MaxNameLen   = MAX_SYM_NAME;
+        DWORD64 disp      = 0;
+        std::string line  = (boost::format("  #%1% 0x%2$x ") % i % addr).str();
+        if (SymFromAddr(process, addr, &disp, sym))
+            line += sym->Name;
+        IMAGEHLP_LINE64 src{};
+        src.SizeOfStruct = sizeof(src);
+        DWORD line_disp  = 0;
+        if (SymGetLineFromAddr64(process, addr, &line_disp, &src))
+            line += (boost::format(" %1%:%2%") % src.FileName % src.LineNumber).str();
+        BOOST_LOG_TRIVIAL(error) << line;
+    }
+    g_last_throw_count = 0;
+}
+} // namespace
+
+void install_throw_tracer()
+{
+    g_ui_thread_id = GetCurrentThreadId();
+    AddVectoredExceptionHandler(1, record_cpp_throw);
+}
+#endif
+
 static void generic_exception_handle()
 {
     // Note: Some wxWidgets APIs use wxLogError() to report errors, eg. wxImage
@@ -1050,6 +1113,9 @@ static void generic_exception_handle()
     } catch (const std::exception& ex) {
         wxLogError(format_wxstr(_L("Snapmaker Orca got an unhandled exception: %1%"), ex.what()));
         BOOST_LOG_TRIVIAL(error) << boost::format("Uncaught exception: %1%") % ex.what();
+#ifdef _WIN32
+        log_last_throw_trace();
+#endif
         flush_logs();
         throw;
     }
@@ -1093,6 +1159,7 @@ void GUI_App::post_init()
 
     m_open_method = "double_click";
     bool switch_to_3d = false;
+    wxArrayString startup_files;
 
     // Before any command line file, so plain models and the empty plate get it too.
     if (is_editor())
@@ -1115,17 +1182,12 @@ void GUI_App::post_init()
                 this->plater()->load_gcode(from_u8(this->init_params->input_files.front()));
                 m_open_method = "gcode";
             } else {
-                mainframe->select_tab(size_t(MainFrame::tp3DEditor));
-                plater_->select_view_3D("3D");
-                wxArrayString input_files;
                 for (auto& file : this->init_params->input_files) {
-                    input_files.push_back(wxString::FromUTF8(file));
+                    startup_files.push_back(wxString::FromUTF8(file));
                 }
-                this->plater()->set_project_filename(_L("Untitled"));
-                this->plater()->load_files(input_files);
                 try {
-                    if (!input_files.empty()) {
-                        std::string           file_path = input_files.front().ToStdString();
+                    if (!startup_files.empty()) {
+                        std::string           file_path = startup_files.front().ToStdString();
                         std::filesystem::path path(file_path);
                         m_open_method = "file_" + path.extension().string();
                     }
@@ -1230,39 +1292,6 @@ void GUI_App::post_init()
         }
     }
 
-    // Start preset sync after project opened, otherwise we could have preset change during project opening which could cause crash
-    if (app_config->get("sync_user_preset") == "true") {
-        // BBS loading user preset
-        // Always async, not such startup step
-        // BOOST_LOG_TRIVIAL(info) << "Loading user presets...";
-        // scrn->SetText(_L("Loading user presets..."));
-        if (m_agent) {
-            start_sync_user_preset();
-        }
-        BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " sync_user_preset: true";
-    } else {
-        BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << " sync_user_preset: false";
-    }
-
-    // The extra CallAfter() is needed because of Mac, where this is the only way
-    // to popup a modal dialog on start without screwing combo boxes.
-    // This is ugly but I honestly found no better way to do it.
-    // Neither wxShowEvent nor wxWindowCreateEvent work reliably.
-    if (this->preset_updater) { // G-Code Viewer does not initialize preset_updater.
-        CallAfter([this] {
-           
-            bool cw_showed = this->config_wizard_startup();
-
-            std::string http_url = get_http_url(app_config->get_country_code());
-            std::string language = GUI::into_u8(current_language_code());
-            std::string network_ver = Slic3r::NetworkAgent::get_version();
-            bool        sys_preset  = app_config->get("sync_system_preset") == "true";
-            this->preset_updater->sync(http_url, language, network_ver, sys_preset ? preset_bundle : nullptr);
-            this->request_version_from_config(false, false);
-
-        });
-    }
-
     if(!m_networking_need_update && m_agent) {
         m_agent->set_on_ssdp_msg_fn(
             [this](std::string json_str) {
@@ -1337,6 +1366,39 @@ void GUI_App::post_init()
     // Sets window property to mainframe so other instances can indentify it.
     OtherInstanceMessageHandler::init_windows_properties(mainframe, m_instance_hash_int);
 #endif //WIN32
+
+    // The loader and startup wizard can both dispatch nested GUI events.
+    // Run them after post_init returns, and start preset sync only after the
+    // project has finished loading so it cannot change presets mid-import.
+    CallAfter([this, startup_files = std::move(startup_files)] {
+        if (m_is_closing || !mainframe)
+            return;
+
+        if (!startup_files.empty()) {
+            mainframe->select_tab(size_t(MainFrame::tp3DEditor));
+            plater()->select_view_3D("3D");
+            plater()->set_project_filename(_L("Untitled"));
+            plater()->load_files(startup_files);
+        }
+
+        if (m_is_closing)
+            return;
+        if (app_config->get("sync_user_preset") == "true" && m_agent)
+            start_sync_user_preset();
+
+        if (preset_updater) {
+            config_wizard_startup();
+            if (m_is_closing)
+                return;
+
+            std::string http_url = get_http_url(app_config->get_country_code());
+            std::string language = GUI::into_u8(current_language_code());
+            std::string network_ver = Slic3r::NetworkAgent::get_version();
+            bool sys_preset = app_config->get("sync_system_preset") == "true";
+            preset_updater->sync(http_url, language, network_ver, sys_preset ? preset_bundle : nullptr);
+            request_version_from_config(false, false);
+        }
+    });
 }
 
 wxDEFINE_EVENT(EVT_ENTER_FORCE_UPGRADE, wxCommandEvent);
@@ -2597,6 +2659,7 @@ bool GUI_App::on_init_inner()
 #ifdef WIN32
     //BBS set crash log folder
     CBaseException::set_log_folder(data_dir());
+    install_throw_tracer();
 #endif
 
 #ifdef __WINDOWS__

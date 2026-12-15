@@ -1219,7 +1219,11 @@ void MainFrame::refresh_project_tabs()
             label += " *";
         m_project_tabs->SetPageText(i, label);
     }
-    if (active != wxNOT_FOUND)
+    // Only when it differs: wxAuiNotebook moves focus on every selection change,
+    // which repaints the 3D canvas synchronously. This runs from take_snapshot()
+    // (via update_title), so that repaint can land while the caller still holds
+    // the plate list lock.
+    if (active != wxNOT_FOUND && active != m_project_tabs->GetSelection())
         m_project_tabs->ChangeSelection(active);
     if (m_project_tabs->Show(m_projects.size() > 1 || (active == wxNOT_FOUND && !m_projects.empty()))) {
         m_tabpanel->GetBtnsListCtrl()->InvalidateBestSize();
