@@ -16,6 +16,7 @@
 
 #include <boost/log/trivial.hpp>
 
+#include <tbb/enumerable_thread_specific.h>
 #include <tbb/parallel_for.h>
 
 #ifndef NDEBUG
@@ -481,6 +482,7 @@ void slice_facet_at_zs(
     const Vec3i32                                      &edge_ids,
     // Scaled or unscaled zs. If vertices have their zs scaled or transform_vertex_fn scales them, then zs have to be scaled as well.
     const std::vector<float>                         &zs,
+    std::vector<IntersectionLines>                   &pending,
     std::vector<IntersectionLines>                   &lines,
     std::array<std::mutex, 64>                       &lines_mutex)
 {
@@ -490,19 +492,27 @@ void slice_facet_at_zs(
     const float min_z = fminf(vertices[0].z(), fminf(vertices[1].z(), vertices[2].z()));
     const float max_z = fmaxf(vertices[0].z(), fmaxf(vertices[1].z(), vertices[2].z()));
 
-    // find layer extents
-    auto min_layer = std::lower_bound(zs.begin(), zs.end(), min_z); // first layer whose slice_z is >= min_z
-    auto max_layer = std::upper_bound(min_layer, zs.end(), max_z); // first layer whose slice_z is > max_z
+    // Horizontal triangles contribute no slicing lines.
+    if (min_z == max_z || zs.empty() || max_z < zs.front() || min_z > zs.back())
+        return;
+
+    auto min_layer = std::lower_bound(zs.begin(), zs.end(), min_z);
     int  idx_vertex_lowest = (vertices[1].z() == min_z) ? 1 : ((vertices[2].z() == min_z) ? 2 : 0);
 
-    for (auto it = min_layer; it != max_layer; ++ it) {
+    for (auto it = min_layer; it != zs.end() && *it <= max_z; ++it) {
         IntersectionLine il;
-        // Ignore horizontal triangles. Any valid horizontal triangle must have a vertical triangle connected, otherwise the part has zero volume.
-        if (min_z != max_z && slice_facet(*it, vertices, indices, edge_ids, idx_vertex_lowest, false, il) == FacetSliceType::Slicing) {
+        if (slice_facet(*it, vertices, indices, edge_ids, idx_vertex_lowest, false, il) == FacetSliceType::Slicing) {
             assert(il.edge_type != IntersectionLine::FacetEdgeType::Horizontal);
-            size_t slice_id = it - zs.begin();
-            boost::lock_guard<std::mutex> l(lines_mutex[slice_id % lines_mutex.size()]);
-            lines[slice_id].emplace_back(il);
+            const size_t slice_id = it - zs.begin();
+            auto &batch = pending[slice_id];
+            batch.emplace_back(il);
+            // Bound temporary storage while amortizing the lock across nearby faces.
+            constexpr size_t BATCH_SIZE = 32;
+            if (batch.size() == BATCH_SIZE) {
+                boost::lock_guard<std::mutex> lock(lines_mutex[slice_id % lines_mutex.size()]);
+                lines[slice_id].insert(lines[slice_id].end(), batch.begin(), batch.end());
+                batch.clear();
+            }
         }
     }
 }
@@ -516,18 +526,32 @@ static inline std::vector<IntersectionLines> slice_make_lines(
     const std::vector<float>                        &zs,
     const ThrowOnCancel                              throw_on_cancel_fn)
 {
-    std::vector<IntersectionLines>  lines(zs.size(), IntersectionLines());
+    std::vector<IntersectionLines> lines(zs.size());
+    tbb::enumerable_thread_specific<std::vector<IntersectionLines>> batches(
+        [&zs] { return std::vector<IntersectionLines>(zs.size()); });
     std::array<std::mutex, 64>      lines_mutex;
     tbb::parallel_for(
         tbb::blocked_range<int>(0, int(indices.size())),
-        [&vertices, &transform_vertex_fn, &indices, &face_edge_ids, &zs, &lines, &lines_mutex, throw_on_cancel_fn](const tbb::blocked_range<int> &range) {
+        [&, throw_on_cancel_fn](const tbb::blocked_range<int> &range) {
+            auto &pending = batches.local();
             for (int face_idx = range.begin(); face_idx < range.end(); ++ face_idx) {
                 if ((face_idx & 0x0ffff) == 0)
                     throw_on_cancel_fn();
-                slice_facet_at_zs(vertices, transform_vertex_fn, indices[face_idx], face_edge_ids[face_idx], zs, lines, lines_mutex);
+                slice_facet_at_zs(vertices, transform_vertex_fn, indices[face_idx], face_edge_ids[face_idx], zs, pending, lines, lines_mutex);
             }
         }
     );
+    // Each layer now has a single writer, including for partially filled batches.
+    tbb::parallel_for(size_t(0), zs.size(), [&](size_t layer) {
+        auto &dst = lines[layer];
+        for (auto &pending : batches) {
+            auto &batch = pending[layer];
+            if (dst.empty())
+                dst.swap(batch);
+            else if (!batch.empty())
+                dst.insert(dst.end(), batch.begin(), batch.end());
+        }
+    });
     return lines;
 }
 
