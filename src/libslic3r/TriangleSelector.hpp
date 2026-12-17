@@ -318,21 +318,8 @@ public:
         // Orca: cereal stores a std::vector<bool> one byte and one call per bit, and a vector of structs one element at
         // a time. The undo stack stores this data on every paint stroke, so both are stored as plain integer arrays,
         // which cereal copies in bulk. This format only lives in memory (undo stack, collaboration messages).
-        static std::vector<uint64_t> pack_bits(const std::vector<bool> &bits)
-        {
-            std::vector<uint64_t> words((bits.size() + 63) / 64, 0);
-            for (size_t i = 0; i < bits.size(); ++i)
-                if (bits[i])
-                    words[i / 64] |= uint64_t(1) << (i % 64);
-            return words;
-        }
-        static void unpack_bits(const std::vector<uint64_t> &words, uint64_t num_bits, std::vector<bool> &bits)
-        {
-            bits.assign(num_bits, false);
-            for (size_t i = 0; i < num_bits; ++i)
-                if ((words[i / 64] >> (i % 64)) & 1)
-                    bits[i] = true;
-        }
+        static std::vector<uint64_t> pack_bits(const std::vector<bool> &bits);
+        static void unpack_bits(const std::vector<uint64_t> &words, uint64_t num_bits, std::vector<bool> &bits);
         template<class Archive> void save(Archive &ar) const
         {
             std::vector<int32_t> mapping;
@@ -447,6 +434,11 @@ public:
                      EnforcerBlockerType                                                   to_delete_filament = EnforcerBlockerType::NONE,
                      EnforcerBlockerType                                                   replace_filament   = EnforcerBlockerType::NONE,
                      const EnforcerBlockerStateMap                                        *state_map         = nullptr);
+
+    // Orca: same resulting painting as deserialize(data, true, max_ebt), but only the trees of the original triangles that
+    // differ from the data are replaced, each of them reported by on_triangle_painted(). Clears the seed fill selection.
+    // Returns false if everything was rebuilt instead, as most triangles differed; nothing is reported then.
+    bool restore(const TriangleSplittingData &data, EnforcerBlockerType max_ebt = EnforcerBlockerType::ExtruderMax);
 
     // Extract all used facet states from the given TriangleSplittingData.
     static std::vector<EnforcerBlockerType> extract_used_facet_states(const TriangleSplittingData &data);
@@ -638,6 +630,19 @@ protected:
 
     // Private functions:
 private:
+    // A split triangle whose children are being read by deserialize_root().
+    struct DeserializeParent {
+        int     facet_id = 0;
+        Vec3i32 neighbors { -1, -1, -1 };
+        int     processed_children = 0;
+        int     total_children = 0;
+    };
+    // Builds the tree of one original triangle, which must be unsplit. parents is only a buffer to be reused.
+    void deserialize_root(const TriangleSplittingData &data, int triangle_id, int ibit, EnforcerBlockerType max_ebt,
+                          EnforcerBlockerType to_delete_filament, EnforcerBlockerType replace_filament,
+                          const EnforcerBlockerStateMap *state_map, std::vector<DeserializeParent> &parents);
+    bool tree_matches(int facet_idx, const std::vector<bool> &bitstream, size_t &ibit, size_t end, EnforcerBlockerType max_ebt) const;
+
     // Track selected original roots, which stay valid through subdivision and compaction.
     std::vector<int>  m_seed_fill_roots;
     std::vector<bool> m_seed_fill_root_flags;

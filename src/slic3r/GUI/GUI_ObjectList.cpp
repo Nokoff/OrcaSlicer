@@ -3975,7 +3975,14 @@ void ObjectList::add_object_to_list(size_t obj_idx, bool call_selection_changed,
     //std::string item_name_str = (boost::format("[P%1%]%2%") % plate_idx  % model_object->name).str();
     //const wxString& item_name = from_u8(item_name_str);
     const wxString& item_name = from_u8(model_object->name);
-    std::string warning_bitmap = get_warning_icon_name(model_object->mesh().stats());
+    // Orca: only the errors matter here, so add them up instead of copying all the parts into one mesh.
+    TriangleMeshStats stats;
+    for (const ModelVolume* volume : model_object->volumes)
+        if (volume->is_model_part()) {
+            stats.open_edges += volume->mesh().stats().open_edges;
+            stats.repaired_errors.merge(volume->mesh().stats().repaired_errors);
+        }
+    std::string warning_bitmap = get_warning_icon_name(stats);
     const auto item = m_objects_model->AddObject(model_object, warning_bitmap, model_object->is_cut());
     Expand(m_objects_model->GetParent(item));
 

@@ -144,6 +144,7 @@ public:
         m_ebt_colors = ebt_colors;
     }
     void set_filter_state(bool is_filter_state);
+    bool get_filter_state() const { return m_filter_state; }
     std::vector<unsigned int> DetachGlResources();
     void ReleaseGlResources();
 
@@ -252,7 +253,10 @@ public:
     virtual bool gizmo_event(SLAGizmoEventType action, const Vec2d& mouse_position, bool shift_down, bool alt_down, bool control_down);
     void FinishPaintingInteraction();
     void SplitPaintingStroke();
+    // Drops the current stroke without storing it in the model.
     void ResetPaintingStroke();
+    // Orca: is a mouse button held for a stroke that is not stored in the model yet?
+    bool is_painting() const { return m_button_down != Button::None; }
     void DetachTriangleSelectorGlResources();
     void ReleaseTriangleSelectorGlResources();
 

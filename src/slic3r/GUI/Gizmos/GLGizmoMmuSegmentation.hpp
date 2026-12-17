@@ -189,6 +189,17 @@ private:
     PainterGizmoType get_painter_type() const override;
 
     void init_model_triangle_selectors();
+    // Orca: updates the existing selectors to the painting stored in the model, touching only the triangles that differ.
+    // Returns false without changing anything if the selectors were not made for the volumes of the selected object.
+    bool restore_model_triangle_selectors();
+
+    // What each of m_triangle_selectors was made for. Holding the mesh keeps its address from being reused.
+    struct SelectorSource
+    {
+        ObjectID                            volume_id;
+        std::shared_ptr<const TriangleMesh> mesh;
+    };
+    std::vector<SelectorSource> m_selector_sources;
 
     // BBS
     void update_triangle_selectors_colors();

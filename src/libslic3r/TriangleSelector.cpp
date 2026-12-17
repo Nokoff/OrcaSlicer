@@ -4,6 +4,7 @@
 
 #include <boost/container/small_vector.hpp>
 #include <boost/log/trivial.hpp>
+#include <atomic>
 #include <cstddef>
 #include <limits>
 #include <map>
@@ -465,13 +466,16 @@ std::pair<std::vector<Vec3i32>, std::vector<Vec3i32>> TriangleSelector::precompu
 {
     std::vector<Vec3i32> neighbors(m_triangles.size(), Vec3i32(-1, -1, -1));
     std::vector<Vec3i32> neighbors_propagated(m_triangles.size(), Vec3i32(-1, -1, -1));
-    for (int facet_idx = 0; facet_idx < this->m_orig_size_indices; ++facet_idx) {
-        neighbors[facet_idx]            = m_neighbors[facet_idx];
-        neighbors_propagated[facet_idx] = neighbors[facet_idx];
-        assert(this->verify_triangle_neighbors(m_triangles[facet_idx], neighbors[facet_idx]));
-        if (m_triangles[facet_idx].is_split())
-            this->precompute_all_neighbors_recursive(facet_idx, neighbors[facet_idx], neighbors_propagated[facet_idx], neighbors, neighbors_propagated);
-    }
+    // Orca: the trees are only read, and every original triangle writes just the entries of its own tree.
+    tbb::parallel_for(tbb::blocked_range<int>(0, this->m_orig_size_indices, 4096), [&](const tbb::blocked_range<int> &range) {
+        for (int facet_idx = range.begin(); facet_idx < range.end(); ++facet_idx) {
+            neighbors[facet_idx]            = m_neighbors[facet_idx];
+            neighbors_propagated[facet_idx] = neighbors[facet_idx];
+            assert(this->verify_triangle_neighbors(m_triangles[facet_idx], neighbors[facet_idx]));
+            if (m_triangles[facet_idx].is_split())
+                this->precompute_all_neighbors_recursive(facet_idx, neighbors[facet_idx], neighbors_propagated[facet_idx], neighbors, neighbors_propagated);
+        }
+    });
     return std::make_pair(std::move(neighbors), std::move(neighbors_propagated));
 }
 
@@ -2435,6 +2439,43 @@ void TriangleSelector::get_seed_fill_contour_recursive(const int facet_idx, cons
     }
 }
 
+// Orca: calls fn(begin, end) in parallel for blocks covering bits 0 .. num_bits. All blocks start at a multiple of 64
+// bits, so two of them never write to the same storage word of a std::vector<bool>.
+template<class Fn> static void for_each_bit_block(size_t num_bits, Fn &&fn)
+{
+    constexpr size_t block_size = size_t(1) << 16;
+    static_assert(block_size % 64 == 0);
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, (num_bits + block_size - 1) / block_size, 1), [&](const tbb::blocked_range<size_t> &range) {
+        for (size_t block = range.begin(); block < range.end(); ++block)
+            fn(block * block_size, std::min(num_bits, (block + 1) * block_size));
+    });
+}
+
+std::vector<uint64_t> TriangleSelector::TriangleSplittingData::pack_bits(const std::vector<bool> &bits)
+{
+    std::vector<uint64_t> words((bits.size() + 63) / 64, 0);
+    for_each_bit_block(bits.size(), [&](size_t begin, size_t end) {
+        for (size_t word_begin = begin; word_begin < end; word_begin += 64) {
+            uint64_t     word     = 0;
+            const size_t num_bits = std::min<size_t>(64, end - word_begin);
+            for (size_t i = 0; i < num_bits; ++i)
+                word |= uint64_t(bits[word_begin + i]) << i;
+            words[word_begin / 64] = word;
+        }
+    });
+    return words;
+}
+
+void TriangleSelector::TriangleSplittingData::unpack_bits(const std::vector<uint64_t> &words, uint64_t num_bits, std::vector<bool> &bits)
+{
+    bits.assign(num_bits, false);
+    for_each_bit_block(num_bits, [&](size_t begin, size_t end) {
+        for (size_t i = begin; i < end; ++i)
+            if ((words[i / 64] >> (i % 64)) & 1)
+                bits[i] = true;
+    });
+}
+
 TriangleSelector::TriangleSplittingData TriangleSelector::serialize() const {
     // Each original triangle of the mesh is assigned a number encoding its state
     // or how it is split. Each triangle is encoded by 4 bits (xxyy) or by
@@ -2447,76 +2488,117 @@ TriangleSelector::TriangleSplittingData TriangleSelector::serialize() const {
     // The function returns a map from original triangle indices to
     // stream of bits encoding state and offsprings.
 
-    // Using an explicit function object to support recursive call of Serializer::serialize().
-    // This is cheaper than the previous implementation using a recursive call of type erased std::function.
-    // (std::function calls using a pointer, while this implementation calls directly).
-    struct Serializer {
-        const TriangleSelector* triangle_selector;
-        TriangleSplittingData data;
+    // Orca: the trees of the original triangles are independent, so ranges of them are encoded in parallel into packed
+    // words and then joined in order. The result does not depend on the number of threads.
+    struct RangeSerializer {
+        const TriangleSelector               &selector;
+        // Bit offsets are relative to the start of this range.
+        std::vector<TriangleBitStreamMapping> triangles_to_split;
+        std::vector<uint64_t>                 words;
+        size_t                                num_bits { 0 };
+        std::array<bool, size_t(EnforcerBlockerType::ExtruderMax) + 1> used_states {};
 
-        void serialize(int facet_idx) {
-            const Triangle& tr = triangle_selector->m_triangles[facet_idx];
+        // Everything is written in groups of four bits, so a group never crosses a word boundary.
+        void push_nibble(unsigned int nibble)
+        {
+            assert(nibble < 16);
+            const size_t shift = num_bits % 64;
+            if (shift == 0)
+                words.emplace_back(0);
+            words.back() |= uint64_t(nibble) << shift;
+            num_bits += 4;
+        }
+
+        void serialize(int facet_idx)
+        {
+            const Triangle &tr = selector.m_triangles[facet_idx];
 
             // Always save number of split sides. It is zero for unsplit triangles.
-            int split_sides = tr.number_of_split_sides();
+            const int split_sides = tr.number_of_split_sides();
             assert(split_sides >= 0 && split_sides <= 3);
-
-            data.bitstream.push_back(split_sides & 0b01);
-            data.bitstream.push_back(split_sides & 0b10);
 
             if (split_sides) {
                 // If this triangle is split, save which side is split (in case
                 // of one split) or kept (in case of two splits). The value will
                 // be ignored for 3-side split.
-                assert(tr.is_split() && split_sides > 0);
                 assert(tr.special_side() >= 0 && tr.special_side() <= 3);
-                data.bitstream.push_back(tr.special_side() & 0b01);
-                data.bitstream.push_back(tr.special_side() & 0b10);
+                push_nibble(unsigned(split_sides) | (unsigned(tr.special_side() & 0b11) << 2));
                 // Now save all children.
                 // Serialized in reverse order for compatibility with PrusaSlicer 2.3.1.
-                for (int child_idx = split_sides; child_idx >= 0; -- child_idx)
+                for (int child_idx = split_sides; child_idx >= 0; --child_idx)
                     this->serialize(tr.children[child_idx]);
             } else {
                 // In case this is leaf, we better save information about its state.
                 int n = int(tr.get_state());
-                if (n <= static_cast<size_t>(EnforcerBlockerType::ExtruderMax))
-                    data.used_states[n] = true;
+                if (n >= 0 && n < int(used_states.size()))
+                    used_states[n] = true;
 
                 if (n >= 3) {
                     // Store "11" plus one or more 4-bit chunks of (n - 3), where
                     // 0b1111 indicates that another chunk follows.
-                    data.bitstream.insert(data.bitstream.end(), { true, true });
-                    n -= 3;
-                    while (n >= 15) {
-                        for (size_t bit_idx = 0; bit_idx < 4; ++bit_idx)
-                            data.bitstream.push_back(uint64_t(0b1111) & (uint64_t(0b0001) << bit_idx));
-                        n -= 15;
-                    }
-                    for (size_t bit_idx = 0; bit_idx < 4; ++bit_idx)
-                        data.bitstream.push_back(n & (uint64_t(0b0001) << bit_idx));
+                    push_nibble(0b1100);
+                    for (n -= 3; n >= 15; n -= 15)
+                        push_nibble(0b1111);
+                    push_nibble(unsigned(n));
                 } else {
                     // Simple case, compatible with PrusaSlicer 2.3.1 and older for storing paint on supports and seams.
                     // Store 2 bits of n.
-                    data.bitstream.push_back(n & 0b01);
-                    data.bitstream.push_back(n & 0b10);
+                    push_nibble(unsigned(n & 0b11) << 2);
                 }
             }
         }
-    } out { this };
+    };
 
-    out.data.triangles_to_split.reserve(m_orig_size_indices);
-    for (int i=0; i<m_orig_size_indices; ++i)
-        if (const Triangle& tr = m_triangles[i]; tr.is_split() || tr.get_state() != EnforcerBlockerType::NONE) {
-            // Store index of the first bit assigned to ith triangle.
-            out.data.triangles_to_split.emplace_back(i, int(out.data.bitstream.size()));
-            // out the triangle bits.
-            out.serialize(i);
+    constexpr int triangles_per_range = 8192;
+    const int     num_ranges          = (m_orig_size_indices + triangles_per_range - 1) / triangles_per_range;
+    std::vector<RangeSerializer> ranges(num_ranges, RangeSerializer { *this });
+    tbb::parallel_for(tbb::blocked_range<int>(0, num_ranges, 1), [&](const tbb::blocked_range<int> &range) {
+        for (int range_idx = range.begin(); range_idx < range.end(); ++range_idx) {
+            RangeSerializer &out = ranges[range_idx];
+            const int        end = std::min(m_orig_size_indices, (range_idx + 1) * triangles_per_range);
+            for (int i = range_idx * triangles_per_range; i < end; ++i)
+                if (const Triangle &tr = m_triangles[i]; tr.is_split() || tr.get_state() != EnforcerBlockerType::NONE) {
+                    // Store index of the first bit assigned to ith triangle.
+                    out.triangles_to_split.emplace_back(i, int(out.num_bits));
+                    // out the triangle bits.
+                    out.serialize(i);
+                }
         }
+    });
 
-    // May be stored onto Undo / Redo stack, thus conserve memory.
-    out.data.triangles_to_split.shrink_to_fit();
-    out.data.bitstream.shrink_to_fit();
-    return out.data;
+    TriangleSplittingData data;
+    std::vector<size_t>   triangle_offsets(num_ranges + 1, 0);
+    std::vector<size_t>   bit_offsets(num_ranges + 1, 0);
+    for (int i = 0; i < num_ranges; ++i) {
+        triangle_offsets[i + 1] = triangle_offsets[i] + ranges[i].triangles_to_split.size();
+        bit_offsets[i + 1]      = bit_offsets[i] + ranges[i].num_bits;
+        for (size_t state = 0; state < ranges[i].used_states.size(); ++state)
+            if (ranges[i].used_states[state])
+                data.used_states[state] = true;
+    }
+
+    // Sized exactly, as the data may be stored onto Undo / Redo stack, thus conserve memory.
+    data.triangles_to_split.resize(triangle_offsets.back());
+    tbb::parallel_for(tbb::blocked_range<int>(0, num_ranges, 1), [&](const tbb::blocked_range<int> &range) {
+        for (int range_idx = range.begin(); range_idx < range.end(); ++range_idx) {
+            size_t out_idx = triangle_offsets[range_idx];
+            for (const TriangleBitStreamMapping &mapping : ranges[range_idx].triangles_to_split)
+                data.triangles_to_split[out_idx++] = TriangleBitStreamMapping(mapping.triangle_idx, mapping.bitstream_start_idx + int(bit_offsets[range_idx]));
+        }
+    });
+
+    data.bitstream.assign(bit_offsets.back(), false);
+    for_each_bit_block(data.bitstream.size(), [&](size_t begin, size_t end) {
+        size_t range_idx = size_t(std::upper_bound(bit_offsets.begin(), bit_offsets.end(), begin) - bit_offsets.begin()) - 1;
+        for (size_t bit = begin; bit < end; ++range_idx) {
+            const std::vector<uint64_t> &words     = ranges[range_idx].words;
+            const size_t                 first_bit = bit_offsets[range_idx];
+            for (const size_t range_end = std::min(end, bit_offsets[range_idx + 1]); bit < range_end; ++bit)
+                if ((words[(bit - first_bit) / 64] >> ((bit - first_bit) % 64)) & 1)
+                    data.bitstream[bit] = true;
+        }
+    });
+    return data;
 }
 
 std::vector<EnforcerBlockerType> TriangleSelector::extract_used_facet_states(const TriangleSplittingData &data)
@@ -2551,128 +2633,246 @@ void TriangleSelector::deserialize(const TriangleSplittingData& data,
     // Here the triangles count account for both the nodes and leaves, thus the following line may overestimate.
     m_vertices.reserve(std::max(m_mesh.its.vertices.size(), m_triangles.size() / 2));
 
-    // Vector to store all parents that have offsprings.
-    struct ProcessingInfo {
-        int facet_id = 0;
-        Vec3i32 neighbors { -1, -1, -1 };
-        int processed_children = 0;
-        int total_children = 0;
-    };
     // Depth-first queue of a source mesh triangle and its childern.
     // kept outside of the loop to avoid re-allocating inside the loop.
-    std::vector<ProcessingInfo> parents;
+    std::vector<DeserializeParent> parents;
 
-    for (auto [triangle_id, ibit] : data.triangles_to_split) {
-        assert(triangle_id < int(m_triangles.size()));
-        assert(ibit < int(data.bitstream.size()));
-        auto next_nibble = [&data, &ibit = ibit]() {
-            int n = 0;
-            for (int i = 0; i < 4; ++ i)
-                n |= data.bitstream[ibit ++] << i;
-            return n;
-        };
+    for (auto [triangle_id, ibit] : data.triangles_to_split)
+        deserialize_root(data, triangle_id, ibit, max_ebt, to_delete_filament, replace_filament, state_map, parents);
+}
 
-        parents.clear();
-        while (true) {
-            // Read next triangle info.
-            int code = next_nibble();
-            int num_of_split_sides = code & 0b11;
-            int num_of_children = num_of_split_sides == 0 ? 0 : num_of_split_sides + 1;
-            bool is_split = num_of_children != 0;
-            // Only valid if not is_split. Value of the second nibble was subtracted by 3, so it is added back.
-            // auto state = is_split ? EnforcerBlockerType::NONE : EnforcerBlockerType((code & 0b1100) == 0b1100 ? next_nibble() + 3 : code >> 2);
-            auto state = EnforcerBlockerType::NONE;
-            //// BBS
-            //if (state > max_ebt)
-            //    state = EnforcerBlockerType::NONE;
+void TriangleSelector::deserialize_root(const TriangleSplittingData    &data,
+                                        const int                       triangle_id,
+                                        int                             ibit,
+                                        const EnforcerBlockerType       max_ebt,
+                                        const EnforcerBlockerType       to_delete_filament,
+                                        const EnforcerBlockerType       replace_filament,
+                                        const EnforcerBlockerStateMap  *state_map,
+                                        std::vector<DeserializeParent> &parents)
+{
+    assert(triangle_id < int(m_triangles.size()));
+    assert(ibit < int(data.bitstream.size()));
+    auto next_nibble = [&data, &ibit]() {
+        int n = 0;
+        for (int i = 0; i < 4; ++ i)
+            n |= data.bitstream[ibit ++] << i;
+        return n;
+    };
 
-            if (!is_split) {
-                if ((code & 0b1100) == 0b1100) {
-                    int next_code = next_nibble();
-                    int num       = 0;
-                    while (next_code == 0b1111) {
-                        num++;
-                        next_code = next_nibble();
-                    }
-                    state = EnforcerBlockerType(next_code + 15 * num + 3); // old:next_nibble() + 3;
-                } else {
-                    state = EnforcerBlockerType(code >> 2);
+    parents.clear();
+    while (true) {
+        // Read next triangle info.
+        int code = next_nibble();
+        int num_of_split_sides = code & 0b11;
+        int num_of_children = num_of_split_sides == 0 ? 0 : num_of_split_sides + 1;
+        bool is_split = num_of_children != 0;
+        // Only valid if not is_split. Value of the second nibble was subtracted by 3, so it is added back.
+        // auto state = is_split ? EnforcerBlockerType::NONE : EnforcerBlockerType((code & 0b1100) == 0b1100 ? next_nibble() + 3 : code >> 2);
+        auto state = EnforcerBlockerType::NONE;
+        //// BBS
+        //if (state > max_ebt)
+        //    state = EnforcerBlockerType::NONE;
+
+        if (!is_split) {
+            if ((code & 0b1100) == 0b1100) {
+                int next_code = next_nibble();
+                int num       = 0;
+                while (next_code == 0b1111) {
+                    num++;
+                    next_code = next_nibble();
                 }
-            }
-
-            if (state_map != nullptr && state != EnforcerBlockerType::NONE) {
-                const size_t state_idx = static_cast<size_t>(state);
-                state = state_idx < state_map->size() ? (*state_map)[state_idx] : EnforcerBlockerType::NONE;
+                state = EnforcerBlockerType(next_code + 15 * num + 3); // old:next_nibble() + 3;
             } else {
-                if (state == to_delete_filament)
-                    state = replace_filament;
-                else if (to_delete_filament != EnforcerBlockerType::NONE && state != EnforcerBlockerType::NONE) {
-                    state = state > to_delete_filament ? EnforcerBlockerType((int) state - 1) : state;
-                }
+                state = EnforcerBlockerType(code >> 2);
             }
+        }
 
-            if (state > max_ebt) {
-                assert(false);
-                state = EnforcerBlockerType::NONE;
+        if (state_map != nullptr && state != EnforcerBlockerType::NONE) {
+            const size_t state_idx = static_cast<size_t>(state);
+            state = state_idx < state_map->size() ? (*state_map)[state_idx] : EnforcerBlockerType::NONE;
+        } else {
+            if (state == to_delete_filament)
+                state = replace_filament;
+            else if (to_delete_filament != EnforcerBlockerType::NONE && state != EnforcerBlockerType::NONE) {
+                state = state > to_delete_filament ? EnforcerBlockerType((int) state - 1) : state;
             }
+        }
 
-            // Only valid if is_split.
-            int special_side = code >> 2;
+        if (state > max_ebt) {
+            assert(false);
+            state = EnforcerBlockerType::NONE;
+        }
 
-            // Take care of the first iteration separately, so handling of the others is simpler.
-            if (parents.empty()) {
-                if (is_split) {
-                    // root is split, add it into list of parents and split it.
-                    // then go to the next.
-                    Vec3i32 neighbors = m_neighbors[triangle_id];
-                    parents.push_back({triangle_id, neighbors, 0, num_of_children});
-                    m_triangles[triangle_id].set_division(num_of_split_sides, special_side);
-                    perform_split(triangle_id, neighbors, EnforcerBlockerType::NONE);
-                    continue;
-                } else {
-                    // root is not split. just set the state and that's it.
-                    m_triangles[triangle_id].set_state(state);
-                    break;
-                }
-            }
+        // Only valid if is_split.
+        int special_side = code >> 2;
 
-            // This is not the first iteration. This triangle is a child of last seen parent.
-            assert(! parents.empty());
-            assert(parents.back().processed_children < parents.back().total_children);
-
-            if (ProcessingInfo& last = parents.back();  is_split) {
-                // split the triangle and save it as parent of the next ones.
-                const Triangle &tr = m_triangles[last.facet_id];
-                int   child_idx = last.total_children - last.processed_children - 1;
-                Vec3i32 neighbors = this->child_neighbors(tr, last.neighbors, child_idx);
-                int this_idx = tr.children[child_idx];
-                m_triangles[this_idx].set_division(num_of_split_sides, special_side);
-                perform_split(this_idx, neighbors, EnforcerBlockerType::NONE);
-                parents.push_back({this_idx, neighbors, 0, num_of_children});
+        // Take care of the first iteration separately, so handling of the others is simpler.
+        if (parents.empty()) {
+            if (is_split) {
+                // root is split, add it into list of parents and split it.
+                // then go to the next.
+                Vec3i32 neighbors = m_neighbors[triangle_id];
+                parents.push_back({triangle_id, neighbors, 0, num_of_children});
+                m_triangles[triangle_id].set_division(num_of_split_sides, special_side);
+                perform_split(triangle_id, neighbors, EnforcerBlockerType::NONE);
+                continue;
             } else {
-                // this triangle belongs to last split one
-                int child_idx = last.total_children - last.processed_children - 1;
-                m_triangles[m_triangles[last.facet_id].children[child_idx]].set_state(state);
-                ++last.processed_children;
+                // root is not split. just set the state and that's it.
+                m_triangles[triangle_id].set_state(state);
+                break;
             }
+        }
 
-            // If all children of the past parent triangle are claimed, move to grandparent.
-            while (parents.back().processed_children == parents.back().total_children) {
-                parents.pop_back();
+        // This is not the first iteration. This triangle is a child of last seen parent.
+        assert(! parents.empty());
+        assert(parents.back().processed_children < parents.back().total_children);
 
-                if (parents.empty())
-                    break;
+        if (DeserializeParent& last = parents.back();  is_split) {
+            // split the triangle and save it as parent of the next ones.
+            const Triangle &tr = m_triangles[last.facet_id];
+            int   child_idx = last.total_children - last.processed_children - 1;
+            Vec3i32 neighbors = this->child_neighbors(tr, last.neighbors, child_idx);
+            int this_idx = tr.children[child_idx];
+            m_triangles[this_idx].set_division(num_of_split_sides, special_side);
+            perform_split(this_idx, neighbors, EnforcerBlockerType::NONE);
+            parents.push_back({this_idx, neighbors, 0, num_of_children});
+        } else {
+            // this triangle belongs to last split one
+            int child_idx = last.total_children - last.processed_children - 1;
+            m_triangles[m_triangles[last.facet_id].children[child_idx]].set_state(state);
+            ++last.processed_children;
+        }
 
-                // And increment the grandparent children counter, because
-                // we have just finished that branch and got back here.
-                ++parents.back().processed_children;
-            }
+        // If all children of the past parent triangle are claimed, move to grandparent.
+        while (parents.back().processed_children == parents.back().total_children) {
+            parents.pop_back();
 
-            // In case we popped back the root, we should be done.
             if (parents.empty())
                 break;
+
+            // And increment the grandparent children counter, because
+            // we have just finished that branch and got back here.
+            ++parents.back().processed_children;
         }
+
+        // In case we popped back the root, we should be done.
+        if (parents.empty())
+            break;
     }
+}
+
+// Does the live tree under facet_idx equal the tree stored at bit ibit? Advances ibit past the stored tree.
+bool TriangleSelector::tree_matches(const int facet_idx, const std::vector<bool> &bitstream, size_t &ibit, const size_t end, const EnforcerBlockerType max_ebt) const
+{
+    auto next_nibble = [&bitstream, &ibit, end]() {
+        if (ibit + 4 > end)
+            return -1;
+        int n = 0;
+        for (int i = 0; i < 4; ++i)
+            n |= int(bitstream[ibit++]) << i;
+        return n;
+    };
+
+    const Triangle &tr   = m_triangles[facet_idx];
+    const int       code = next_nibble();
+    if (code < 0)
+        return false;
+    const int split_sides = code & 0b11;
+    if (split_sides != tr.number_of_split_sides())
+        return false;
+    if (split_sides != 0) {
+        if ((code >> 2) != tr.special_side())
+            return false;
+        for (int child_idx = split_sides; child_idx >= 0; --child_idx)
+            if (!tree_matches(tr.children[child_idx], bitstream, ibit, end, max_ebt))
+                return false;
+        return true;
+    }
+
+    int state = code >> 2;
+    if (state == 3) {
+        int extension = next_nibble();
+        for (; extension == 0b1111; extension = next_nibble())
+            state += 15;
+        if (extension < 0)
+            return false;
+        state += extension;
+    }
+    // deserialize() drops the states it was told not to accept.
+    if (state > int(max_ebt))
+        state = int(EnforcerBlockerType::NONE);
+    return int(tr.get_state()) == state;
+}
+
+bool TriangleSelector::restore(const TriangleSplittingData &data, const EnforcerBlockerType max_ebt)
+{
+    const std::vector<TriangleBitStreamMapping> &mapping  = data.triangles_to_split;
+    const size_t                                 num_bits = data.bitstream.size();
+
+    // Only well formed data can be compared tree by tree.
+    bool well_formed = num_bits <= size_t(std::numeric_limits<int>::max());
+    for (size_t i = 0; i < mapping.size() && well_formed; ++i) {
+        const TriangleBitStreamMapping &m = mapping[i];
+        well_formed = m.triangle_idx >= 0 && m.triangle_idx < m_orig_size_indices && m.bitstream_start_idx >= 0 && size_t(m.bitstream_start_idx) < num_bits &&
+                      (i == 0 || (mapping[i - 1].triangle_idx < m.triangle_idx && mapping[i - 1].bitstream_start_idx < m.bitstream_start_idx));
+    }
+
+    std::vector<uint8_t> differs;
+    std::atomic<int>     num_different{0};
+    if (well_formed) {
+        // The flags have to be cleared before a tree is compared or removed: selected triangles are tracked by root.
+        seed_fill_unselect_all_triangles();
+        differs.assign(m_orig_size_indices, 0);
+        tbb::parallel_for(tbb::blocked_range<int>(0, m_orig_size_indices, 4096), [&](const tbb::blocked_range<int> &range) {
+            auto it = std::lower_bound(mapping.begin(), mapping.end(), range.begin(),
+                                       [](const TriangleBitStreamMapping &m, const int idx) { return m.triangle_idx < idx; });
+            int  num_different_in_range = 0;
+            for (int i = range.begin(); i < range.end(); ++i) {
+                bool matches;
+                if (it != mapping.end() && it->triangle_idx == i) {
+                    size_t       ibit = size_t(it->bitstream_start_idx);
+                    const size_t end  = ++it == mapping.end() ? num_bits : size_t(it->bitstream_start_idx);
+                    matches           = tree_matches(i, data.bitstream, ibit, end, max_ebt);
+                } else {
+                    // Roots that are not stored are unsplit and not painted.
+                    matches = !m_triangles[i].is_split() && m_triangles[i].get_state() == EnforcerBlockerType::NONE;
+                }
+                if (!matches) {
+                    differs[i] = 1;
+                    ++num_different_in_range;
+                }
+            }
+            num_different += num_different_in_range;
+        });
+    }
+
+    // Replacing most of the trees one by one is no faster than starting over.
+    if (!well_formed || num_different > m_orig_size_indices / 2) {
+        this->deserialize(data, true, max_ebt);
+        return false;
+    }
+    if (num_different == 0)
+        return true;
+
+    // Remove all the outdated trees before building any, so that a new tree never shares midpoints with an outdated one.
+    for (int i = 0; i < m_orig_size_indices; ++i)
+        if (differs[i]) {
+            undivide_triangle(i);
+            m_triangles[i].set_state(EnforcerBlockerType::NONE);
+        }
+
+    std::vector<DeserializeParent> parents;
+    for (const TriangleBitStreamMapping &m : mapping)
+        if (differs[m.triangle_idx])
+            deserialize_root(data, m.triangle_idx, m.bitstream_start_idx, max_ebt, EnforcerBlockerType::NONE, EnforcerBlockerType::NONE, nullptr, parents);
+
+    for (int i = 0; i < m_orig_size_indices; ++i)
+        if (differs[i])
+            on_triangle_painted(i);
+
+    if (2 * m_invalid_triangles > int(m_triangles.size()))
+        garbage_collect();
+    return true;
 }
 
 void TriangleSelector::TriangleSplittingData::update_used_states(const size_t bitstream_start_idx) {

@@ -10803,6 +10803,10 @@ struct Plater::priv
         { this->take_snapshot(std::string(snapshot_name.ToUTF8().data()), snapshot_type); }*/
     int  get_active_snapshot_index();
 
+    // Orca: the painting gizmo open in the canvas in use, or nullptr.
+    GLGizmoPainterBase* active_painter_gizmo();
+    // Stores a brush stroke in progress in the model as if the mouse button was released.
+    void finish_painting_stroke();
     void undo();
     void redo();
     void undo_redo_to(size_t time_to_load);
@@ -11231,8 +11235,19 @@ Plater::priv::priv(Plater *q, MainFrame *main_frame)
     this->background_process_timer.SetOwner(this->q, 0);
     this->q->Bind(wxEVT_TIMER, [this](wxTimerEvent &evt)
     {
-        if (!this->suppressed_backround_processing_update)
-            this->update_restart_background_process(false, false);
+        if (this->suppressed_backround_processing_update)
+            return;
+        // Orca: applying the model to the print would freeze a brush stroke, whose result is not in the model yet anyway.
+        // Try again later. A running slicing process works on outdated data, so it is not left running.
+        if (const GLGizmoPainterBase* painter = this->active_painter_gizmo(); painter != nullptr && painter->is_painting() &&
+            !this->background_process.running()) {
+            const wxMouseState mouse = wxGetMouseState();
+            if (mouse.LeftIsDown() || mouse.RightIsDown()) {
+                this->background_process_timer.Start(500, wxTIMER_ONE_SHOT);
+                return;
+            }
+        }
+        this->update_restart_background_process(false, false);
     });
 
     update();
@@ -11679,7 +11694,7 @@ void Plater::priv::update(unsigned int flags)
     this->view3D->reload_scene(false, flags & (unsigned int)UpdateParams::FORCE_FULL_SCREEN_REFRESH);
     this->preview->reload_print();
     //BBS assemble view
-    this->assemble_view->reload_scene(false, flags);
+    this->assemble_view->reload_scene(false, (flags & (unsigned int)UpdateParams::FORCE_FULL_SCREEN_REFRESH) != 0);
 
     if (current_panel && q->is_preview_shown()) {
         q->force_update_all_plate_thumbnails();
@@ -18026,8 +18041,22 @@ void Plater::priv::take_snapshot(const std::string& snapshot_name, const UndoRed
     BOOST_LOG_TRIVIAL(info) << "Undo / Redo snapshot taken: " << snapshot_name << ", Undo / Redo stack memory: " << Slic3r::format_memsize_MB(this->undo_redo_stack().memsize()) << log_memory_info();
 }
 
+GLGizmoPainterBase* Plater::priv::active_painter_gizmo()
+{
+    GLCanvas3D* canvas = get_current_canvas3D();
+    return canvas == nullptr ? nullptr : dynamic_cast<GLGizmoPainterBase*>(canvas->get_gizmos_manager().get_current());
+}
+
+void Plater::priv::finish_painting_stroke()
+{
+    if (GLGizmoPainterBase* painter = active_painter_gizmo(); painter != nullptr && painter->is_painting())
+        painter->FinishPaintingInteraction();
+}
+
 void Plater::priv::undo()
 {
+    // Orca: a stroke in progress becomes a step of its own, which is then the one to undo.
+    finish_painting_stroke();
     const std::vector<UndoRedo::Snapshot> &snapshots = this->undo_redo_stack().snapshots();
     auto it_current = std::lower_bound(snapshots.begin(), snapshots.end(), UndoRedo::Snapshot(this->undo_redo_stack().active_snapshot_time()));
     // BBS: undo-redo until modify record
@@ -18047,6 +18076,7 @@ void Plater::priv::undo()
 
 void Plater::priv::redo()
 {
+    finish_painting_stroke();
     const std::vector<UndoRedo::Snapshot> &snapshots = this->undo_redo_stack().snapshots();
     auto it_current = std::lower_bound(snapshots.begin(), snapshots.end(), UndoRedo::Snapshot(this->undo_redo_stack().active_snapshot_time()));
     // BBS: undo-redo until modify record
@@ -18084,6 +18114,7 @@ void Plater::priv::undo_redo_to(std::vector<UndoRedo::Snapshot>::const_iterator 
 {
     // Make sure that no updating function calls take_snapshot until we are done.
     SuppressSnapshots snapshot_supressor(q);
+    const auto undo_redo_start = std::chrono::steady_clock::now();
 
     const size_t active_snapshot_time = this->undo_redo_stack().active_snapshot_time();
     const bool undoing = it_snapshot->timestamp < active_snapshot_time;
@@ -18245,7 +18276,11 @@ void Plater::priv::undo_redo_to(std::vector<UndoRedo::Snapshot>::const_iterator 
         if (new_selected_settings_on_sidebar || new_selected_layer_on_sidebar)
             this->sidebar->obj_list()->set_selected_layers_range_idx(layer_range_idx);
 
+        const auto snapshot_loaded = std::chrono::steady_clock::now();
         this->update_after_undo_redo(snapshot_copy, temp_snapshot_was_taken);
+        BOOST_LOG_TRIVIAL(info) << "Undo / Redo timing: load snapshot "
+                                << std::chrono::duration<double, std::milli>(snapshot_loaded - undo_redo_start).count() << " ms, update views "
+                                << std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - snapshot_loaded).count() << " ms";
         if (filament_change)
             refresh_filaments_after_undo_redo();
         // Enable layer editing after the Undo / Redo jump.
@@ -23097,6 +23132,7 @@ void Plater::undo_to(int selection)
         return;
     }
 
+    p->finish_painting_stroke();
     const int idx = p->get_active_snapshot_index() - selection - 1;
     p->undo_redo_to(p->undo_redo_stack().snapshots()[idx].timestamp);
 }
@@ -23107,6 +23143,7 @@ void Plater::redo_to(int selection)
         return;
     }
 
+    p->finish_painting_stroke();
     const int idx = p->get_active_snapshot_index() + selection + 1;
     p->undo_redo_to(p->undo_redo_stack().snapshots()[idx].timestamp);
 }

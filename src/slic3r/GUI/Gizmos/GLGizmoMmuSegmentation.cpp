@@ -96,6 +96,7 @@ void GLGizmoMmuSegmentation::on_shutdown()
 {
     m_parent.use_slope(false);
     m_parent.toggle_model_objects_visibility(true);
+    m_selector_sources.clear();
 }
 
 std::string GLGizmoMmuSegmentation::on_get_name() const
@@ -1562,9 +1563,45 @@ void GLGizmoMmuSegmentation::collab_update_volume(int vol_idx, const TriangleSel
     if (vol_idx < 0 || vol_idx >= int(m_triangle_selectors.size()))
         return;
     const EnforcerBlockerType max_ebt = (EnforcerBlockerType) std::min(m_extruders_colors.size(), (size_t) EnforcerBlockerType::ExtruderMax);
-    m_triangle_selectors[vol_idx]->deserialize(data, true, max_ebt);
-    m_triangle_selectors[vol_idx]->request_update_render_data(true);
+    const bool in_place = m_triangle_selectors[vol_idx]->restore(data, max_ebt);
+    m_triangle_selectors[vol_idx]->request_update_render_data(true, !in_place);
+    m_applied_seed_fill_revisions.clear();
     m_parent.set_as_dirty();
+}
+
+bool GLGizmoMmuSegmentation::restore_model_triangle_selectors()
+{
+    const ModelObject *mo = m_c->selection_info()->model_object();
+    if (mo == nullptr || m_extruders_colors.empty() || m_triangle_selectors.empty() || m_selector_sources.size() != m_triangle_selectors.size())
+        return false;
+
+    std::vector<const ModelVolume*> volumes;
+    for (const ModelVolume *mv : mo->volumes)
+        if (mv->is_model_part())
+            volumes.emplace_back(mv);
+    if (volumes.size() != m_triangle_selectors.size())
+        return false;
+    for (size_t i = 0; i < volumes.size(); ++i) {
+        const auto *selector = dynamic_cast<const TriangleSelectorPatch*>(m_triangle_selectors[i].get());
+        if (selector == nullptr || selector->get_filter_state() || volumes[i]->id() != m_selector_sources[i].volume_id || volumes[i]->mesh_ptr() != m_selector_sources[i].mesh)
+            return false;
+    }
+
+    ResetPaintingStroke();
+    const EnforcerBlockerType max_ebt = (EnforcerBlockerType)std::min(m_extruders_colors.size(), (size_t)EnforcerBlockerType::ExtruderMax);
+    m_volumes_extruder_idxs.clear();
+    for (size_t i = 0; i < volumes.size(); ++i) {
+        const bool in_place = m_triangle_selectors[i]->restore(volumes[i]->mmu_segmentation_facets.get_data(), max_ebt);
+        m_triangle_selectors[i]->request_update_render_data(true, !in_place);
+        m_volumes_extruder_idxs.push_back(volumes[i]->extruder_id());
+    }
+    // The filament of a volume, which colors its unpainted triangles, may have changed.
+    update_triangle_selectors_colors();
+    // The highlight of the fill tools was cleared.
+    m_seed_fill_last_mesh_id = -1;
+    m_applied_seed_fill_revisions.clear();
+    m_parent.set_as_dirty();
+    return true;
 }
 
 void GLGizmoMmuSegmentation::init_model_triangle_selectors()
@@ -1574,6 +1611,7 @@ void GLGizmoMmuSegmentation::init_model_triangle_selectors()
     ResetPaintingStroke();
     DetachTriangleSelectorGlResources();
     m_triangle_selectors.clear();
+    m_selector_sources.clear();
     m_volumes_extruder_idxs.clear();
 
     // Don't continue when extruders colors are not initialized
@@ -1604,6 +1642,7 @@ void GLGizmoMmuSegmentation::init_model_triangle_selectors()
         m_triangle_selectors.back()->request_update_render_data();
         m_triangle_selectors.back()->set_wireframe_needed(true);
         m_volumes_extruder_idxs.push_back(mv->extruder_id());
+        m_selector_sources.push_back({ mv->id(), mv->mesh_ptr() });
     }
 }
 
@@ -1634,6 +1673,9 @@ void GLGizmoMmuSegmentation::update_from_model_object(bool first_update)
     if (int prev_extruders_count = int(m_extruders_colors.size());
         prev_extruders_count != int(current_extruder_colors.size()) || current_extruder_colors != m_extruders_colors)
         this->init_extruders_data(current_extruder_colors);
+    // Orca: undo and redo usually change the painting of the same volumes, so there is no need to start over.
+    else if (this->restore_model_triangle_selectors())
+        return;
 
     this->init_model_triangle_selectors();
 }
