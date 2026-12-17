@@ -142,8 +142,12 @@ private:
         int cutter_instance_idx = -1;
         Vec3d result_center = Vec3d::Zero();
         bool delete_input = false;
+        // Difference only: the material the cut takes away is kept as its own object.
+        bool keep_removed = false;
         bool empty = false;
         TriangleMesh mesh;
+        // The removed material, in model-object coordinates.
+        TriangleMesh removed_mesh;
         std::vector<uint8_t> source_faces;
         PreviewAnnotations annotations;
     };
@@ -157,6 +161,7 @@ private:
         Preview snapshot;
         bool apply_on_completion = false;
         TriangleMesh mesh;
+        TriangleMesh removed_mesh;
         std::vector<uint8_t> source_faces;
         std::vector<PreviewFacetData> surfaces;
         std::optional<TriangleSelector::SavedPainting> saved_painting;
@@ -179,6 +184,8 @@ private:
     MeshBooleanSelectingState m_selecting_state;
     bool m_diff_delete_input = false;
     bool m_inter_delete_input = false;
+    // Difference: keep the cut-away material as a separate object instead of discarding it.
+    bool m_keep_removed_piece = false;
     int m_new_face_filament = 0; // 0 inherits the target volume's base filament.
     CutterKind m_cutter_kind = CutterKind::Brush;
     Vec3d m_cutter_size = Vec3d(10.0, 10.0, 10.0);
@@ -205,7 +212,10 @@ private:
     int m_cutter_preview_instance_idx = -1;
     std::vector<HiddenPreviewVolume> m_preview_hidden_volumes;
 
-    void generate_new_volume(bool delete_input, const TriangleMesh& mesh_result, PreviewAnnotations&& annotations);
+    void generate_new_volume(bool delete_input, const TriangleMesh& mesh_result, PreviewAnnotations&& annotations,
+                             TriangleMesh&& removed_piece = TriangleMesh());
+    // Adds the removed material as a new object at the source instance's position.
+    void add_removed_piece_object(TriangleMesh&& removed_piece, const ModelObject& object, const ModelVolume& source);
     std::vector<Vec2d> m_polygon_points;
     Eigen::Matrix4d m_polygon_view_projection = Eigen::Matrix4d::Identity();
     std::array<int, 4> m_polygon_viewport{};

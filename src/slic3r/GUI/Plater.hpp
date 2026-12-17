@@ -532,6 +532,8 @@ public:
     // BBS: segment model with CGAL
     void segment(size_t obj_idx, size_t instance_idx, double smoothing_alpha=0.5, int segment_number=5);
     void apply_cut_object_to_model(size_t init_obj_idx, const ModelObjectPtrs& cut_objects);
+    // Copies the objects into the model as new objects, which must already have an instance. Returns their indices.
+    std::vector<size_t> add_model_objects(const ModelObjectPtrs& new_objects);
     void merge(size_t obj_idx, std::vector<int> &vol_indeces);
 
     void send_to_printer(bool isall = false);

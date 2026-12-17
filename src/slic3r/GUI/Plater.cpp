@@ -10747,7 +10747,8 @@ struct Plater::priv
     // BBS: backup & restore
     std::vector<size_t> load_files(const std::vector<fs::path>& input_files, LoadStrategy strategy, bool ask_multi = false,
                                    bool* settings_loaded = nullptr);
-    std::vector<size_t> load_model_objects(const ModelObjectPtrs& model_objects, bool allow_negative_z = false, bool split_object = false, bool auto_drop = true);
+    // select_new = false leaves the current selection alone (no selection-changed event for the object list).
+    std::vector<size_t> load_model_objects(const ModelObjectPtrs& model_objects, bool allow_negative_z = false, bool split_object = false, bool auto_drop = true, bool select_new = true);
 
     fs::path get_export_file_path(GUI::FileType file_type);
     wxString get_export_file(GUI::FileType file_type);
@@ -13149,7 +13150,7 @@ std::vector<size_t> Plater::priv::load_files(const std::vector<fs::path>& input_
 
  #define AUTOPLACEMENT_ON_LOAD
 
-std::vector<size_t> Plater::priv::load_model_objects(const ModelObjectPtrs& model_objects, bool allow_negative_z, bool split_object, bool auto_drop)
+std::vector<size_t> Plater::priv::load_model_objects(const ModelObjectPtrs& model_objects, bool allow_negative_z, bool split_object, bool auto_drop, bool select_new)
 {
     const Vec3d bed_size = Slic3r::to_3d(this->bed.build_volume().bounding_volume2d().size(), 1.0) - 2.0 * Vec3d::Ones();
 
@@ -13312,10 +13313,10 @@ std::vector<size_t> Plater::priv::load_model_objects(const ModelObjectPtrs& mode
         std::vector<size_t> obj_idxs_1 (obj_idxs.begin(), obj_idxs.end() - 1);
 
         wxGetApp().obj_list()->add_objects_to_list(obj_idxs_1, false);
-        wxGetApp().obj_list()->add_object_to_list(obj_idxs[obj_idxs.size() - 1]);
+        wxGetApp().obj_list()->add_object_to_list(obj_idxs[obj_idxs.size() - 1], select_new);
     }
     else
-        wxGetApp().obj_list()->add_objects_to_list(obj_idxs);
+        wxGetApp().obj_list()->add_objects_to_list(obj_idxs, select_new);
 
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ":" << __LINE__ << boost::format(", after add_objects_to_list");
     update();
@@ -21374,6 +21375,12 @@ void Plater::convert_unit(ConversionType conv_type)
         for (int vol_idx : volume_idxs)
             selection.add_volume(last_obj_idx, vol_idx, 0, false);
     }
+}
+
+std::vector<size_t> Plater::add_model_objects(const ModelObjectPtrs& new_objects)
+{
+    // Keeps each object's own instance placement and height, and does not change the selection.
+    return p->load_model_objects(new_objects, false, false, false, false);
 }
 
 void Plater::apply_cut_object_to_model(size_t obj_idx, const ModelObjectPtrs& new_objects)

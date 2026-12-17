@@ -29,6 +29,35 @@ namespace GUI {
 static const std::string warning_text = _u8L("Unable to perform boolean operation on selected parts");
 static std::atomic<bool> boolean_preview_worker_active{ false };
 
+// The material a difference takes out of the source: the source clipped to the cutter. For several
+// cutters (a brush stroke that crosses itself) each is clipped against what the earlier ones left,
+// the same order subtract_brush_cutters() uses, so the pieces do not overlap. An empty mesh with a
+// true return means the cutter touches nothing.
+static bool compute_removed_piece(const TriangleMesh& source, const std::vector<TriangleMesh>& tools,
+                                  TriangleMesh& removed, const std::atomic<bool>& cancelled)
+{
+    using namespace Slic3r::MeshBoolean::mcut;
+    indexed_triangle_set merged;
+    TriangleMesh remaining = source;
+    for (size_t i = 0; i < tools.size() && !remaining.empty(); ++i) {
+        if (cancelled.load(std::memory_order_acquire))
+            return false;
+        BooleanResult piece;
+        if (!make_boolean(remaining, tools[i], piece, "INTERSECTION"))
+            return false;
+        if (!piece.mesh.empty())
+            its_merge(merged, piece.mesh.its);
+        if (i + 1 < tools.size()) {
+            BooleanResult rest;
+            if (!make_boolean(remaining, tools[i], rest, "A_NOT_B"))
+                return false;
+            remaining = std::move(rest.mesh);
+        }
+    }
+    removed = TriangleMesh(std::move(merged));
+    return true;
+}
+
 GLGizmoMeshBoolean::GLGizmoMeshBoolean(GLCanvas3D& parent, const std::string& icon_filename, unsigned int sprite_id)
     : GLGizmoBase(parent, icon_filename, sprite_id)
 {
@@ -736,6 +765,11 @@ void GLGizmoMeshBoolean::on_render_input_window(float x, float y, float bottom_l
             }
             ImGui::EndCombo();
         }
+
+        const bool keep_removed_before = m_keep_removed_piece;
+        m_imgui->bbl_checkbox(_L("Keep removed piece as its own object"), m_keep_removed_piece);
+        if (keep_removed_before != m_keep_removed_piece)
+            clear_preview();
     }
 
     bool enable_button = m_src.mv && (m_operation_mode == MeshBooleanOperation::Difference && m_cutter_kind != CutterKind::Mesh ? true : m_tool.mv != nullptr);
@@ -859,6 +893,7 @@ bool GLGizmoMeshBoolean::create_preview(const std::string& operation, bool delet
     preview.source_transform = m_src.trafo;
     preview.tool_transform = primitive_cutter ? Transform3d::Identity() : m_tool.trafo;
     preview.delete_input = delete_input;
+    preview.keep_removed = m_keep_removed_piece && m_operation_mode == MeshBooleanOperation::Difference && operation == "A_NOT_B";
     auto work = std::make_shared<PreviewWork>();
     work->snapshot = std::move(preview);
     work->apply_on_completion = apply_on_completion;
@@ -900,12 +935,13 @@ bool GLGizmoMeshBoolean::start_preview_work(const std::shared_ptr<PreviewWork>& 
     work->started = true;
     try {
         std::thread([work, source_mesh = std::move(work->source_input), tool_meshes = std::move(work->tool_inputs),
-                     operation = work->operation]() mutable {
+                     operation = work->operation, keep_removed = work->snapshot.keep_removed]() mutable {
             struct WorkerActiveReset {
                 ~WorkerActiveReset() { boolean_preview_worker_active.store(false, std::memory_order_release); }
             } reset_active;
             Slic3r::MeshBoolean::mcut::BooleanResult result;
             bool success = false;
+            TriangleMesh removed_piece;
             try {
                 success = !work->cancelled.load(std::memory_order_acquire) &&
                           (tool_meshes.size() == 1 ?
@@ -913,6 +949,9 @@ bool GLGizmoMeshBoolean::start_preview_work(const std::shared_ptr<PreviewWork>& 
                                operation == "A_NOT_B" && subtract_brush_cutters(source_mesh, tool_meshes, result));
                 success = success && result.source_faces.size() == result.mesh.its.indices.size() &&
                           result.source_face_ids.size() == result.mesh.its.indices.size();
+                // A failure here fails the whole cut, so material the user asked to keep is never lost silently.
+                if (success && keep_removed)
+                    success = compute_removed_piece(source_mesh, tool_meshes, removed_piece, work->cancelled);
                 if (success && !result.mesh.empty() && !work->cancelled.load(std::memory_order_acquire)) {
                     if (work->saved_painting && work->source_paint_mesh)
                         work->saved_painting->mesh = *work->source_paint_mesh;
@@ -978,6 +1017,7 @@ bool GLGizmoMeshBoolean::start_preview_work(const std::shared_ptr<PreviewWork>& 
             std::lock_guard<std::mutex> lock(work->mutex);
             if (!work->cancelled.load(std::memory_order_acquire) && success) {
                 work->mesh = std::move(result.mesh);
+                work->removed_mesh = std::move(removed_piece);
                 work->source_faces = std::move(result.source_faces);
                 work->success = true;
             }
@@ -1036,6 +1076,7 @@ bool GLGizmoMeshBoolean::poll_preview_work()
     if (work->apply_on_completion) {
         m_preview->empty = work->mesh.empty();
         m_preview->mesh = std::move(work->mesh);
+        m_preview->removed_mesh = std::move(work->removed_mesh);
         m_preview->annotations = std::move(work->annotations);
         wxGetApp().notification_manager()->close_plater_warning_notification(warning_text);
         apply_preview();
@@ -1045,6 +1086,7 @@ bool GLGizmoMeshBoolean::poll_preview_work()
     Preview preview = std::move(*m_preview);
     m_preview.reset();
     preview.annotations = std::move(work->annotations);
+    preview.removed_mesh = std::move(work->removed_mesh);
     finish_preview(std::move(preview), std::move(work->mesh), std::move(work->source_faces), std::move(work->surfaces));
     return false;
 }
@@ -1441,6 +1483,9 @@ void GLGizmoMeshBoolean::apply_preview()
             return;
         }
         const int source_index = int(source_it - object->volumes.begin());
+        // Remove the whole target part; if asked, it lives on as its own object.
+        if (m_preview->keep_removed && !m_preview->removed_mesh.empty())
+            add_removed_piece_object(std::move(m_preview->removed_mesh), *object, *m_src.mv);
         object->delete_volume(source_index);
         m_src.reset();
         if (delete_tool) {
@@ -1456,7 +1501,8 @@ void GLGizmoMeshBoolean::apply_preview()
     }
 
     restore_preview_inputs();
-    generate_new_volume(m_preview->delete_input, m_preview->mesh, std::move(m_preview->annotations));
+    generate_new_volume(m_preview->delete_input, m_preview->mesh, std::move(m_preview->annotations),
+                        m_preview->keep_removed ? std::move(m_preview->removed_mesh) : TriangleMesh());
     clear_preview();
 }
 
@@ -1586,7 +1632,30 @@ void GLGizmoMeshBoolean::on_save(cereal::BinaryOutputArchive &ar) const
     ar(m_enable, m_operation_mode, m_selecting_state, m_diff_delete_input, m_inter_delete_input, m_src, m_tool);
 }
 
-void GLGizmoMeshBoolean::generate_new_volume(bool delete_input, const TriangleMesh& mesh_result, PreviewAnnotations&& annotations) {
+void GLGizmoMeshBoolean::add_removed_piece_object(TriangleMesh&& removed_piece, const ModelObject& object, const ModelVolume& source)
+{
+    const int instance_idx = m_parent.get_selection().get_instance_idx();
+    if (removed_piece.empty() || instance_idx < 0 || size_t(instance_idx) >= object.instances.size())
+        return;
+
+    // A one-part object in a scratch model; the plater copies it in and places it on the plate.
+    Model scratch;
+    ModelObject* piece = scratch.add_object();
+    piece->name = object.name + " - removed";
+    piece->input_file = object.input_file;
+    piece->config.apply(object.config);
+    ModelVolume* volume = piece->add_volume(std::move(removed_piece));
+    volume->name = source.name + " - removed";
+    volume->config.apply(source.config);
+    volume->set_material_id(source.material_id());
+    // Same instance placement as the source, so the piece starts exactly where it was cut out.
+    piece->add_instance(*object.instances[instance_idx]);
+
+    wxGetApp().plater()->add_model_objects({ piece });
+}
+
+void GLGizmoMeshBoolean::generate_new_volume(bool delete_input, const TriangleMesh& mesh_result, PreviewAnnotations&& annotations,
+                                             TriangleMesh&& removed_piece) {
     ModelObject* curr_model_object = m_c && m_c->selection_info() ? m_c->selection_info()->model_object() : nullptr;
     const int object_idx = m_parent.get_selection().get_object_idx();
     if (!curr_model_object || mesh_result.empty() || !m_src.mv || m_src.volume_idx < 0 ||
@@ -1632,6 +1701,12 @@ void GLGizmoMeshBoolean::generate_new_volume(bool delete_input, const TriangleMe
     //new_volume->supported_facets.assign(old_volume->supported_facets);
     //new_volume->seam_facets.assign(old_volume->seam_facets);
     //new_volume->mmu_segmentation_facets.assign(old_volume->mmu_segmentation_facets);
+
+    // Done inside this snapshot so one Undo takes back the cut and the new object together.
+    // Needs old_volume, so before it is deleted. The new volume is selected again at the end,
+    // which hands the selection back from the new object.
+    if (!removed_piece.empty())
+        add_removed_piece_object(std::move(removed_piece), *curr_model_object, *old_volume);
 
     // delete old_volume
     std::swap(curr_model_object->volumes[m_src.volume_idx], curr_model_object->volumes.back());
