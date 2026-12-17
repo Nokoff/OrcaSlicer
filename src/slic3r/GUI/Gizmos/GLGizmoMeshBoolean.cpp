@@ -26,36 +26,30 @@
 namespace Slic3r {
 namespace GUI {
 
-static const std::string warning_text = _u8L("Unable to perform boolean operation on selected parts");
+static const std::string warning_text = _u8L("The cut could not be made in this part");
 static std::atomic<bool> boolean_preview_worker_active{ false };
 
-// The material a difference takes out of the source: the source clipped to the cutter. For several
-// cutters (a brush stroke that crosses itself) each is clipped against what the earlier ones left,
-// the same order subtract_brush_cutters() uses, so the pieces do not overlap. An empty mesh with a
-// true return means the cutter touches nothing.
-static bool compute_removed_piece(const TriangleMesh& source, const std::vector<TriangleMesh>& tools,
-                                  TriangleMesh& removed, const std::atomic<bool>& cancelled)
+static ModelVolume* find_volume(const ModelObject& object, const ObjectID& id)
 {
-    using namespace Slic3r::MeshBoolean::mcut;
-    indexed_triangle_set merged;
-    TriangleMesh remaining = source;
-    for (size_t i = 0; i < tools.size() && !remaining.empty(); ++i) {
-        if (cancelled.load(std::memory_order_acquire))
-            return false;
-        BooleanResult piece;
-        if (!make_boolean(remaining, tools[i], piece, "INTERSECTION"))
-            return false;
-        if (!piece.mesh.empty())
-            its_merge(merged, piece.mesh.its);
-        if (i + 1 < tools.size()) {
-            BooleanResult rest;
-            if (!make_boolean(remaining, tools[i], rest, "A_NOT_B"))
-                return false;
-            remaining = std::move(rest.mesh);
-        }
-    }
-    removed = TriangleMesh(std::move(merged));
-    return true;
+    const auto it = std::find_if(object.volumes.begin(), object.volumes.end(),
+        [&id](const ModelVolume* volume) { return volume->id() == id; });
+    return it == object.volumes.end() ? nullptr : *it;
+}
+
+static void delete_volume(ModelObject& object, const ModelVolume* volume)
+{
+    const auto it = std::find(object.volumes.begin(), object.volumes.end(), volume);
+    if (it != object.volumes.end())
+        object.delete_volume(size_t(it - object.volumes.begin()));
+}
+
+// With one part left, its settings belong to the object.
+static void move_single_part_config_to_object(ModelObject& object)
+{
+    if (object.volumes.size() != 1 || object.volumes.front()->config.empty())
+        return;
+    object.config.apply(object.volumes.front()->config);
+    object.volumes.front()->config.reset();
 }
 
 GLGizmoMeshBoolean::GLGizmoMeshBoolean(GLCanvas3D& parent, const std::string& icon_filename, unsigned int sprite_id)
@@ -70,16 +64,143 @@ GLGizmoMeshBoolean::~GLGizmoMeshBoolean()
     m_preview_work.reset();
 }
 
-bool GLGizmoMeshBoolean::click_cutter() const
+bool GLGizmoMeshBoolean::Preview::empty() const
 {
-    return m_operation_mode == MeshBooleanOperation::Difference &&
-           (m_cutter_kind == CutterKind::Sphere || m_cutter_kind == CutterKind::Cube);
+    return std::all_of(parts.begin(), parts.end(),
+        [](const PreviewPart& part) { return part.unchanged || part.mesh.empty(); });
+}
+
+void GLGizmoMeshBoolean::show_warning(const std::string& text)
+{
+    close_warning();
+    m_shown_warning = text;
+    wxGetApp().notification_manager()->push_plater_warning_notification(text);
+}
+
+void GLGizmoMeshBoolean::close_warning()
+{
+    if (m_shown_warning.empty())
+        return;
+    wxGetApp().notification_manager()->close_plater_warning_notification(m_shown_warning);
+    m_shown_warning.clear();
+}
+
+const ModelObject* GLGizmoMeshBoolean::selected_object() const
+{
+    return m_c && m_c->selection_info() ? m_c->selection_info()->model_object() : nullptr;
+}
+
+int GLGizmoMeshBoolean::count_model_parts(const ModelObject& object)
+{
+    return int(std::count_if(object.volumes.begin(), object.volumes.end(),
+        [](const ModelVolume* volume) { return volume->is_model_part(); }));
+}
+
+bool GLGizmoMeshBoolean::cuts_all_parts() const
+{
+    const ModelObject* object = selected_object();
+    return m_operation_mode == MeshBooleanOperation::Difference && object &&
+           (m_settings.cut_all_parts || count_model_parts(*object) == 1);
+}
+
+std::vector<ModelVolume*> GLGizmoMeshBoolean::target_volumes() const
+{
+    if (!cuts_all_parts())
+        return m_src.mv ? std::vector<ModelVolume*>{ m_src.mv } : std::vector<ModelVolume*>{};
+    std::vector<ModelVolume*> targets;
+    for (ModelVolume* volume : selected_object()->volumes)
+        if (volume->is_model_part() && (m_settings.cutter_kind != CutterKind::Shape || volume != m_tool.mv))
+            targets.push_back(volume);
+    return targets;
+}
+
+void GLGizmoMeshBoolean::ensure_source_volume()
+{
+    if (m_src.mv || m_preview || m_preview_work)
+        return;
+    const std::vector<ModelVolume*> targets = target_volumes();
+    if (targets.empty())
+        return;
+    const ModelVolumePtrs& volumes = selected_object()->volumes;
+    m_src.trafo = targets.front()->get_matrix();
+    m_src.volume_idx = int(std::find(volumes.begin(), volumes.end(), targets.front()) - volumes.begin());
+    set_src_volume(targets.front());
+}
+
+void GLGizmoMeshBoolean::select_cutter(int volume_idx)
+{
+    ModelVolume* volume = selected_object()->volumes[volume_idx];
+    m_tool.trafo = volume->get_matrix();
+    m_tool.volume_idx = volume_idx;
+    set_tool_volume(volume);
+}
+
+bool GLGizmoMeshBoolean::cut_with_shape(bool apply_on_completion)
+{
+    if (!m_tool.mv)
+        return false;
+    ensure_source_volume();
+    return create_preview("A_NOT_B", m_tool.mv->is_negative_volume() || m_diff_delete_input, apply_on_completion);
+}
+
+void GLGizmoMeshBoolean::add_shape(const std::string& type_name)
+{
+    // After this frame: adding a part changes the selection, which closes this tool, and may open a dialog.
+    wxGetApp().CallAfter([type_name]() {
+        GLCanvas3D* canvas = wxGetApp().plater()->get_view3D_canvas3D();
+        if (!canvas->get_selection().is_single_full_instance())
+            return;
+        wxGetApp().obj_list()->load_generic_subobject(type_name, ModelVolumeType::NEGATIVE_VOLUME);
+        GLGizmosManager& gizmos = canvas->get_gizmos_manager();
+        if (gizmos.get_current_type() != GLGizmosManager::Move)
+            gizmos.open_gizmo(GLGizmosManager::Move);
+    });
+}
+
+void GLGizmoMeshBoolean::cut_with_selected_part(RemovedPiece removed_piece)
+{
+    GLCanvas3D* canvas = wxGetApp().plater()->get_view3D_canvas3D();
+    Selection& selection = canvas->get_selection();
+    if (!selection.is_single_volume_or_modifier())
+        return;
+    const GLVolume* gl_volume = selection.get_first_volume();
+    const ModelVolume* volume = gl_volume ? get_model_volume(*gl_volume, selection.get_model()->objects) : nullptr;
+    if (!volume)
+        return;
+    const ObjectID cutter_id = volume->id();
+
+    GLGizmosManager& gizmos = canvas->get_gizmos_manager();
+    gizmos.reset_all_states();
+    // The tool works on a whole object.
+    selection.add_instance(gl_volume->object_idx(), gl_volume->instance_idx());
+    wxGetApp().obj_list()->update_selections();
+
+    auto* gizmo = dynamic_cast<GLGizmoMeshBoolean*>(gizmos.get_gizmo(GLGizmosManager::MeshBoolean));
+    if (!gizmo || !gizmos.open_gizmo(GLGizmosManager::MeshBoolean))
+        return;
+    gizmo->m_menu_cut = MenuCut{ cutter_id, gizmo->m_settings };
+    gizmo->m_settings = Settings();
+    gizmo->m_settings.removed_piece = removed_piece;
+    canvas->set_as_dirty();
+    canvas->request_extra_frame();
+}
+
+void GLGizmoMeshBoolean::start_menu_cut()
+{
+    m_menu_cut->started = true;
+    const ModelVolumePtrs& volumes = selected_object()->volumes;
+    const auto it = std::find_if(volumes.begin(), volumes.end(),
+        [this](const ModelVolume* volume) { return volume->id() == m_menu_cut->cutter_id; });
+    if (it == volumes.end())
+        return;
+    select_cutter(int(it - volumes.begin()));
+    cut_with_shape(true);
 }
 
 bool GLGizmoMeshBoolean::gizmo_event(SLAGizmoEventType action, const Vec2d& mouse_position, bool shift_down, bool alt_down, bool control_down) 
 {
-    const bool brush_mode = m_operation_mode == MeshBooleanOperation::Difference && m_cutter_kind == CutterKind::Brush;
-    const bool polygon_mode = m_operation_mode == MeshBooleanOperation::Difference && m_cutter_kind == CutterKind::Polygon;
+    const bool brush_mode = m_operation_mode == MeshBooleanOperation::Difference && m_settings.cutter_kind == CutterKind::Brush;
+    const bool polygon_mode = m_operation_mode == MeshBooleanOperation::Difference && m_settings.cutter_kind == CutterKind::Polygon;
     if (action == SLAGizmoEventType::Escape) {
         if (!polygon_mode || m_polygon_points.empty())
             return false;
@@ -87,10 +208,10 @@ bool GLGizmoMeshBoolean::gizmo_event(SLAGizmoEventType action, const Vec2d& mous
         m_parent.set_as_dirty();
         return true;
     }
-    if (action == SLAGizmoEventType::LeftDown && (click_cutter() || polygon_mode)) {
+    if (action == SLAGizmoEventType::LeftDown && polygon_mode) {
         if (m_preview || m_preview_work)
             return true;
-        if (polygon_mode && !m_polygon_points.empty()) {
+        if (!m_polygon_points.empty()) {
             if ((mouse_position - m_polygon_points.back()).squaredNorm() > 16.0)
                 m_polygon_points.push_back(mouse_position);
             m_parent.set_as_dirty();
@@ -136,12 +257,13 @@ bool GLGizmoMeshBoolean::gizmo_event(SLAGizmoEventType action, const Vec2d& mous
 
         // Cast a ray on all meshes, pick the closest hit and save it for the respective mesh
         for (int mesh_id = 0; mesh_id < int(trafo_matrices.size()); ++mesh_id) {
-            if ((brush_mode || click_cutter() || polygon_mode) && !mo->volumes[mesh_id]->is_model_part())
+            // Clicking the model must not turn it into the cutter; the list in the panel can.
+            const bool pick_model = brush_mode || polygon_mode || m_selecting_state != MeshBooleanSelectingState::SelectTool;
+            if (pick_model != mo->volumes[mesh_id]->is_model_part())
                 continue;
             MeshRaycaster mesh_raycaster = MeshRaycaster(mo->volumes[mesh_id]->mesh_ptr());
             const auto* clipping_plane = m_c->object_clipper()->get_clipping_plane();
-            const bool point_cutter = click_cutter() || polygon_mode;
-            const bool has_hit = point_cutter
+            const bool has_hit = polygon_mode
                 ? mesh_raycaster.closest_hit(mouse_position, trafo_matrices[mesh_id], camera, hit, normal, clipping_plane)
                 : mesh_raycaster.unproject_on_mesh(mouse_position, trafo_matrices[mesh_id], camera, hit, normal, clipping_plane, &facet);
             if (has_hit) {
@@ -167,23 +289,15 @@ bool GLGizmoMeshBoolean::gizmo_event(SLAGizmoEventType action, const Vec2d& mous
         if (closest_hit_mesh_id < 0)
             return true;
 
-        if (click_cutter() || polygon_mode) {
+        if (polygon_mode) {
             m_src.trafo = mo->volumes[closest_hit_mesh_id]->get_matrix();
             m_src.volume_idx = closest_hit_mesh_id;
             set_src_volume(mo->volumes[closest_hit_mesh_id]);
-            if (polygon_mode) {
-                m_polygon_view_projection = camera.get_projection_matrix().matrix() * camera.get_view_matrix().matrix();
-                m_polygon_viewport = camera.get_viewport();
-                m_polygon_instance_idx = instance_idx;
-                m_polygon_instance_transform = mi->get_matrix();
-                m_polygon_points.push_back(mouse_position);
-            } else {
-                m_cutter_position = trafo_matrices[closest_hit_mesh_id] * closest_hit.cast<double>();
-                m_cutter_position_initialized = true;
-                ++m_cutter_revision;
-                update_cutter_preview();
-                create_preview("A_NOT_B", false, true);
-            }
+            m_polygon_view_projection = camera.get_projection_matrix().matrix() * camera.get_view_matrix().matrix();
+            m_polygon_viewport = camera.get_viewport();
+            m_polygon_instance_idx = instance_idx;
+            m_polygon_instance_transform = mi->get_matrix();
+            m_polygon_points.push_back(mouse_position);
             m_parent.set_as_dirty();
             return true;
         }
@@ -198,7 +312,8 @@ bool GLGizmoMeshBoolean::gizmo_event(SLAGizmoEventType action, const Vec2d& mous
                     set_src_volume(mo->volumes[closest_hit_mesh_id]);
                 }
             }
-            if (!m_brush_stroke_active || !m_src.mv || closest_hit_mesh_id != m_src.volume_idx)
+            // Cutting all parts, the stroke may run from one part onto the next.
+            if (!m_brush_stroke_active || !m_src.mv || (closest_hit_mesh_id != m_src.volume_idx && !cuts_all_parts()))
                 return true;
 
             const Vec3d world_hit = trafo_matrices[closest_hit_mesh_id] * closest_hit.cast<double>();
@@ -210,9 +325,7 @@ bool GLGizmoMeshBoolean::gizmo_event(SLAGizmoEventType action, const Vec2d& mous
         }
 
         if (get_selecting_state() == MeshBooleanSelectingState::SelectTool) {
-            m_tool.trafo = mo->volumes[closest_hit_mesh_id]->get_matrix();
-            m_tool.volume_idx = closest_hit_mesh_id;
-            set_tool_volume(mo->volumes[closest_hit_mesh_id]);
+            select_cutter(closest_hit_mesh_id);
             return true;
         }
         if (get_selecting_state() == MeshBooleanSelectingState::SelectSource) {
@@ -236,8 +349,8 @@ bool GLGizmoMeshBoolean::on_mouse(const wxMouseEvent &mouse_event)
     // over some object
     bool control_down           = mouse_event.CmdDown();
     bool grabber_contains_mouse = (get_hover_id() != -1);
-    const bool brush_mode = m_state == On && m_operation_mode == MeshBooleanOperation::Difference && m_cutter_kind == CutterKind::Brush;
-    const bool polygon_mode = m_state == On && m_operation_mode == MeshBooleanOperation::Difference && m_cutter_kind == CutterKind::Polygon;
+    const bool brush_mode = m_state == On && m_operation_mode == MeshBooleanOperation::Difference && m_settings.cutter_kind == CutterKind::Brush;
+    const bool polygon_mode = m_state == On && m_operation_mode == MeshBooleanOperation::Difference && m_settings.cutter_kind == CutterKind::Polygon;
     if (polygon_mode && m_polygon_press_active) {
         if (mouse_event.Dragging() && mouse_event.LeftIsDown()) {
             // Mouse jitter during a click must not move the camera: any view change
@@ -261,7 +374,7 @@ bool GLGizmoMeshBoolean::on_mouse(const wxMouseEvent &mouse_event)
         if (!mouse_event.LeftIsDown())
             m_polygon_press_active = false;
     }
-    if (m_cutter_kind == CutterKind::Polygon && !m_polygon_points.empty()) {
+    if (m_settings.cutter_kind == CutterKind::Polygon && !m_polygon_points.empty()) {
         if (mouse_event.RightDown() && !control_down) {
             m_polygon_points.clear();
             m_parent.set_as_dirty();
@@ -317,7 +430,7 @@ bool GLGizmoMeshBoolean::on_init()
 
 std::string GLGizmoMeshBoolean::on_get_name() const
 {
-    return _u8L("Mesh Boolean");
+    return _u8L("Advanced Cut");
 }
 
 bool GLGizmoMeshBoolean::on_is_activable() const
@@ -329,28 +442,19 @@ void GLGizmoMeshBoolean::on_render()
 {
     update_busy_cursor();
     if (m_parent.get_selection().get_object_idx() < 0) {
-        if (m_section_clipper_owned && m_c)
-            m_c->object_clipper()->release();
-        m_section_view_enabled = false;
-        m_section_clipper_owned = false;
         return;
     }
     static ModelObject* last_mo = nullptr;
     ModelObject* curr_mo = m_parent.get_selection().get_model()->objects[m_parent.get_selection().get_object_idx()];
     if (last_mo != curr_mo) {
-        if (m_section_clipper_owned && m_c)
-            m_c->object_clipper()->release();
-        m_section_view_enabled = false;
-        m_section_clipper_owned = false;
         last_mo = curr_mo;
         m_polygon_points.clear();
         clear_preview();
         m_src.reset();
         m_tool.reset();
-        m_cutter_position_initialized = false;
-        m_cutter_preview_model.reset();
         m_operation_mode = MeshBooleanOperation::Difference;
         m_selecting_state = MeshBooleanSelectingState::SelectSource;
+        m_parent.request_extra_frame();
         return;
     }
     BoundingBoxf3 src_bb;
@@ -378,13 +482,17 @@ void GLGizmoMeshBoolean::on_render()
     const int instance_idx = m_parent.get_selection().get_instance_idx();
     if (instance_idx < 0 || size_t(instance_idx) >= mo->instances.size())
         return;
+    if (m_menu_cut && !m_menu_cut->started)
+        start_menu_cut();
     const Selection& selection = m_parent.get_selection();
     const Selection::IndicesList& idxs = selection.get_volume_idxs();
+    std::vector<int> target_idxs;
+    for (const ModelVolume* target : target_volumes())
+        target_idxs.push_back(int(std::find(mo->volumes.begin(), mo->volumes.end(), target) - mo->volumes.begin()));
     for (unsigned int i : idxs) {
         const GLVolume* volume = selection.get_volume(i);
-        if(volume->volume_idx() == m_src.volume_idx) {
-            src_bb = volume->transformed_convex_hull_bounding_box();
-        }
+        if (std::find(target_idxs.begin(), target_idxs.end(), volume->volume_idx()) != target_idxs.end())
+            src_bb.merge(volume->transformed_convex_hull_bounding_box());
         if (volume->volume_idx() == m_tool.volume_idx) {
             tool_bb = volume->transformed_convex_hull_bounding_box();
         }
@@ -395,20 +503,11 @@ void GLGizmoMeshBoolean::on_render()
     m_parent.get_selection().render_bounding_box(src_bb, src_color, m_parent.get_scale());
     m_parent.get_selection().render_bounding_box(tool_bb, tool_color, m_parent.get_scale());
 
-    if (m_section_view_enabled)
-        m_c->object_clipper()->render_cut();
-
     if (m_preview && !preview_is_current())
         clear_preview();
     if (m_preview)
         render_preview();
-    else if (m_operation_mode == MeshBooleanOperation::Difference && m_cutter_kind != CutterKind::Mesh &&
-             m_cutter_kind != CutterKind::Brush && m_cutter_kind != CutterKind::Polygon) {
-        if (!m_cutter_preview_model)
-            update_cutter_preview();
-        render_cutter_preview();
-    }
-    if (m_operation_mode == MeshBooleanOperation::Difference && m_cutter_kind == CutterKind::Brush)
+    if (m_operation_mode == MeshBooleanOperation::Difference && m_settings.cutter_kind == CutterKind::Brush)
         render_brush_cursor();
 }
 
@@ -421,9 +520,6 @@ void GLGizmoMeshBoolean::on_set_state()
         m_brush_stroke_points.clear();
         m_src.reset();
         m_tool.reset();
-        m_cutter_position_initialized = false;
-        m_section_view_enabled = false;
-        m_section_clipper_owned = false;
         m_diff_delete_input = false;
         m_inter_delete_input = false;
         m_operation_mode = MeshBooleanOperation::Difference;
@@ -434,18 +530,17 @@ void GLGizmoMeshBoolean::on_set_state()
         m_polygon_points.clear();
         m_brush_stroke_active = false;
         m_brush_stroke_points.clear();
-        if (m_section_clipper_owned && m_c)
-            m_c->object_clipper()->release();
-        m_section_view_enabled = false;
-        m_section_clipper_owned = false;
         m_src.reset();
         m_tool.reset();
-        m_cutter_position_initialized = false;
         m_diff_delete_input = false;
         m_inter_delete_input = false;
         m_operation_mode = MeshBooleanOperation::Undef;
         m_selecting_state = MeshBooleanSelectingState::Undef;
-        wxGetApp().notification_manager()->close_plater_warning_notification(warning_text);
+        if (m_menu_cut) {
+            m_settings = m_menu_cut->saved_settings;
+            m_menu_cut.reset();
+        }
+        close_warning();
         update_busy_cursor();
     }
 }
@@ -479,13 +574,8 @@ void GLGizmoMeshBoolean::on_render_input_window(float x, float y, float bottom_l
     ImGuiWrapper::push_toolbar_style(currt_scale);
     GizmoImguiSetNextWIndowPos(x, y, ImGuiCond_Always, 0.0f, 0.0f);
     GizmoImguiBegin("MeshBoolean", ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoTitleBar);
-    m_imgui->text(_L("Applying this edit changes every linked instance of the source part."));
-
     const int max_cap_length = ImGui::GetStyle().WindowPadding.x + ImGui::GetStyle().ItemSpacing.x +
-                               std::max({ImGui::CalcTextSize(_u8L("Source Volume").c_str()).x,
-                                         ImGui::CalcTextSize(_u8L("Tool Volume").c_str()).x,
-                                         ImGui::CalcTextSize(_u8L("Subtract from").c_str()).x,
-                                         ImGui::CalcTextSize(_u8L("Subtract with").c_str()).x});
+                               ImGui::CalcTextSize(_u8L("Cut from").c_str()).x;
 
     const int select_btn_length = 2 * ImGui::GetStyle().FramePadding.x + std::max(ImGui::CalcTextSize(("1 " + _u8L("selected")).c_str()).x, ImGui::CalcTextSize(_u8L("Select").c_str()).x);
 
@@ -544,20 +634,48 @@ void GLGizmoMeshBoolean::on_render_input_window(float x, float y, float bottom_l
         return res;
     };
 
-    m_imgui->text(_L("Difference"));
+    {
+        const std::pair<CutterKind, std::string> cutters[] = {
+            { CutterKind::Shape, _u8L("Shape") },
+            { CutterKind::Brush, _u8L("Brush") },
+            { CutterKind::Polygon, _u8L("Polygon") },
+        };
+        ImGui::AlignTextToFramePadding();
+        m_imgui->text(_L("Cut with"));
+        for (const auto& [kind, label] : cutters) {
+            ImGui::SameLine();
+            if (selectable(label, m_settings.cutter_kind == kind, ImVec2(0, 0)) && m_settings.cutter_kind != kind) {
+                m_settings.cutter_kind = kind;
+                m_polygon_points.clear();
+                m_brush_stroke_active = false;
+                m_brush_stroke_points.clear();
+                m_selecting_state = MeshBooleanSelectingState::SelectSource;
+                ++m_cutter_revision;
+                clear_preview();
+            }
+        }
+    }
 
-    ImGui::AlignTextToFramePadding();
-    std::string cap_str1 = m_operation_mode != MeshBooleanOperation::Difference ? _u8L("Part 1") : _u8L("Subtract from");
-    m_imgui->text(cap_str1);
-    ImGui::SameLine(max_cap_length);
+    const bool all_parts = cuts_all_parts();
+    if (all_parts && m_settings.cutter_kind == CutterKind::Shape) {
+        m_selecting_state = MeshBooleanSelectingState::SelectTool;
+        ensure_source_volume();
+    }
+    if (!all_parts) {
+        ImGui::AlignTextToFramePadding();
+        m_imgui->text(_L("Cut from"));
+        ImGui::SameLine(max_cap_length);
+    }
     std::string select_src_str = m_src.mv ? "1 " + _u8L("selected") :
-        (m_cutter_kind == CutterKind::Brush ? _u8L("Auto on stroke") : _u8L("Select"));
+        (m_settings.cutter_kind == CutterKind::Brush ? _u8L("Auto on stroke") : _u8L("Select"));
     select_src_str += "##select_source_volume";
-    ImGui::PushItemWidth(select_btn_length);
-    if (selectable(select_src_str, m_selecting_state == MeshBooleanSelectingState::SelectSource, ImVec2(select_btn_length, 0)))
-        m_selecting_state = MeshBooleanSelectingState::SelectSource;
-    ImGui::PopItemWidth();
-    if (m_src.mv) {
+    if (!all_parts) {
+        ImGui::PushItemWidth(select_btn_length);
+        if (selectable(select_src_str, m_selecting_state == MeshBooleanSelectingState::SelectSource, ImVec2(select_btn_length, 0)))
+            m_selecting_state = MeshBooleanSelectingState::SelectSource;
+        ImGui::PopItemWidth();
+    }
+    if (m_src.mv && !all_parts) {
         ImGui::SameLine();
         ImGui::AlignTextToFramePadding();
         m_imgui->text(m_src.mv->name);
@@ -577,61 +695,9 @@ void GLGizmoMeshBoolean::on_render_input_window(float x, float y, float bottom_l
         ImGui::PopStyleColor(5);
     }
 
-    if (m_operation_mode == MeshBooleanOperation::Difference) {
-        const char* cutter_names[] = { "Mesh", "Box", "Cylinder", "Sphere", "Brush", "Polygon", "Cube" };
-        const CutterKind cutter_order[] = { CutterKind::Brush, CutterKind::Polygon, CutterKind::Sphere, CutterKind::Cube,
-                                            CutterKind::Mesh, CutterKind::Box, CutterKind::Cylinder };
-        const char* cutter_name = cutter_names[static_cast<int>(m_cutter_kind)];
-        if (ImGui::BeginCombo(_u8L("Cutter type").c_str(), _u8L(cutter_name).c_str())) {
-            for (CutterKind kind : cutter_order) {
-                if (ImGui::Selectable(_u8L(cutter_names[static_cast<int>(kind)]).c_str(), m_cutter_kind == kind)) {
-                    m_cutter_kind = kind;
-                    m_polygon_points.clear();
-                    m_brush_stroke_active = false;
-                    m_brush_stroke_points.clear();
-                    if (m_cutter_kind == CutterKind::Mesh)
-                        m_selecting_state = m_tool.mv ? MeshBooleanSelectingState::Undef : MeshBooleanSelectingState::SelectTool;
-                    else
-                        m_selecting_state = MeshBooleanSelectingState::Undef;
-                    ++m_cutter_revision;
-                    clear_preview();
-                    update_cutter_preview();
-                }
-            }
-            ImGui::EndCombo();
-        }
-    }
-    m_imgui->text(_L("The edit applies to all linked instances."));
-
-    if (m_operation_mode != MeshBooleanOperation::Difference || m_cutter_kind == CutterKind::Mesh) {
-        ImGui::AlignTextToFramePadding();
-        std::string cap_str2 = m_operation_mode != MeshBooleanOperation::Difference ? _u8L("Part 2") : _u8L("Subtract with");
-        m_imgui->text(cap_str2);
-        ImGui::SameLine(max_cap_length);
-        std::string select_tool_str = m_tool.mv ? "1 " + _u8L("selected") : _u8L("Select");
-        select_tool_str += "##select_tool_volume";
-        ImGui::PushItemWidth(select_btn_length);
-        if (selectable(select_tool_str, m_selecting_state == MeshBooleanSelectingState::SelectTool, ImVec2(select_btn_length, 0)))
-            m_selecting_state = MeshBooleanSelectingState::SelectTool;
-        ImGui::PopItemWidth();
-        if (m_tool.mv) {
-            ImGui::SameLine();
-            ImGui::AlignTextToFramePadding();
-            m_imgui->text(m_tool.mv->name);
-
-            ImGui::SameLine();
-            ImGui::PushStyleColor(ImGuiCol_Button, { 0, 0, 0, 0 });
-            ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImGui::GetStyleColorVec4(ImGuiCol_Button));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImGui::GetStyleColorVec4(ImGuiCol_Button));
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImGui::GetStyleColorVec4(ImGuiCol_Button));
-            ImGui::PushStyleColor(ImGuiCol_Border, { 0, 0, 0, 0 });
-            if (ImGui::Button((into_u8(ImGui::TextSearchCloseIcon) + "tool").c_str(), {18, 18})) {
-                clear_preview();
-                m_tool.reset();
-            }
-            ImGui::PopStyleColor(5);
-        }
-    } else if (m_cutter_kind == CutterKind::Polygon) {
+    if (m_settings.cutter_kind == CutterKind::Shape) {
+        render_shape_input();
+    } else if (m_settings.cutter_kind == CutterKind::Polygon) {
         m_imgui->text(_L("Click corners around the area to cut through. You can start outside the model."));
         m_imgui->text(_L("Double-click the last corner to apply. Esc or right-click clears the outline."));
         m_imgui->text(_L("Set up the view first: zooming, panning or rotating clears the outline."));
@@ -657,88 +723,20 @@ void GLGizmoMeshBoolean::on_render_input_window(float x, float y, float bottom_l
                     draw->AddLine(mouse, screen_point(m_polygon_points.front()), color, 1.f);
             }
         }
-    } else if (m_cutter_kind == CutterKind::Brush) {
+    } else if (m_settings.cutter_kind == CutterKind::Brush) {
         const double min_radius = 0.25;
         const double max_radius = 100.0;
-        ImGui::SetNextItemWidth(180.0f);
+        ImGui::SetNextItemWidth(m_imgui->scaled(12.0f));
         if (ImGui::DragScalar(_u8L("Brush radius (mm)").c_str(), ImGuiDataType_Double, &m_brush_radius,
                               0.1f, &min_radius, &max_radius, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
             m_brush_radius = std::clamp(m_brush_radius, min_radius, max_radius);
             ++m_cutter_revision;
             clear_preview();
         }
-        m_imgui->text(_L("The first stroke selects the part under the brush."));
-        m_imgui->text(_L("Click and drag over the model to paint a subtract stroke."));
+        if (!all_parts)
+            m_imgui->text(_L("The first stroke selects the part under the brush."));
+        m_imgui->text(_L("Click and drag over the model to paint the area to cut."));
         m_imgui->text(_L("Release the mouse to preview the cut."));
-    } else {
-        bool cutter_changed = false;
-        auto input_mm = [&cutter_changed](const char* label, double& value) {
-            ImGui::SetNextItemWidth(80.0f);
-            const double step = ImGui::GetIO().KeyShift ? 0.001 : 0.01;
-            const double fast_step = ImGui::GetIO().KeyShift ? 0.01 : 0.1;
-            cutter_changed |= ImGui::InputDouble(label, &value, step, fast_step, "%.3f", ImGuiInputTextFlags_CharsDecimal);
-        };
-        auto input_position_mm = [&](const char* label, double& value) {
-            input_mm(label, value);
-            if (m_snap_cutter_position && ImGui::IsItemDeactivatedAfterEdit()) {
-                const double snapped = std::round(value / 0.05) * 0.05;
-                if (snapped != value) {
-                    value = snapped;
-                    cutter_changed = true;
-                }
-            }
-        };
-        bool section_view = m_section_view_enabled;
-        if (ImGui::Checkbox(_u8L("Section view").c_str(), &section_view)) {
-            m_section_view_enabled = section_view;
-            if (m_section_view_enabled) {
-                m_section_clipper_owned = true;
-                m_c->object_clipper()->set_behavior(true, true, 0.0);
-                m_c->object_clipper()->set_position_by_ratio(0.5, false);
-            } else {
-                m_c->object_clipper()->release();
-                m_section_clipper_owned = false;
-            }
-            m_parent.set_as_dirty();
-        }
-        if (m_section_view_enabled) {
-            float section_depth = float(m_c->object_clipper()->get_position());
-            if (m_imgui->slider_float("Section depth##boolean_section", &section_depth, 0.0f, 1.0f, "%.2f"))
-                m_c->object_clipper()->set_position_by_ratio(section_depth, true);
-        }
-        ImGui::TextUnformatted(_u8L("Dimensions (mm)").c_str());
-        if (m_cutter_kind == CutterKind::Box) {
-            input_mm("X##cutter_size_x", m_cutter_size.x()); ImGui::SameLine();
-            input_mm("Y##cutter_size_y", m_cutter_size.y()); ImGui::SameLine();
-            input_mm("Z##cutter_size_z", m_cutter_size.z());
-        } else if (m_cutter_kind == CutterKind::Cube) {
-            input_mm("Side length##cutter_cube_side", m_cube_side);
-            m_cube_side = std::max(0.05, m_cube_side);
-        } else if (m_cutter_kind == CutterKind::Cylinder) {
-            input_mm("Diameter##cutter_diameter", m_cutter_size.x()); ImGui::SameLine();
-            input_mm("Height##cutter_height", m_cutter_size.z());
-        } else {
-            input_mm("Diameter##cutter_sphere_diameter", m_cutter_size.x());
-        }
-        ImGui::TextUnformatted(_u8L("Center position (world mm)").c_str());
-        ImGui::Checkbox(_u8L("Snap position to 0.05 mm").c_str(), &m_snap_cutter_position);
-        input_position_mm("X##cutter_position_x", m_cutter_position.x()); ImGui::SameLine();
-        input_position_mm("Y##cutter_position_y", m_cutter_position.y()); ImGui::SameLine();
-        input_position_mm("Z##cutter_position_z", m_cutter_position.z());
-        m_imgui->text(_L("Hold Shift for 0.001 mm steps."));
-        if (m_cutter_kind != CutterKind::Sphere) {
-            ImGui::TextUnformatted(_u8L("Rotation (degrees)").c_str());
-            input_mm("X##cutter_rotation_x", m_cutter_rotation.x()); ImGui::SameLine();
-            input_mm("Y##cutter_rotation_y", m_cutter_rotation.y()); ImGui::SameLine();
-            input_mm("Z##cutter_rotation_z", m_cutter_rotation.z());
-        }
-        if (cutter_changed) {
-            for (int axis = 0; axis < 3; ++axis)
-                m_cutter_size[axis] = std::max(0.05, m_cutter_size[axis]);
-            ++m_cutter_revision;
-            clear_preview();
-            update_cutter_preview();
-        }
     }
 
     if (m_operation_mode == MeshBooleanOperation::Difference) {
@@ -748,78 +746,83 @@ void GLGizmoMeshBoolean::on_render_input_window(float x, float y, float bottom_l
             if (filament_colours)
                 filament_count = std::max(1, int(filament_colours->values.size()));
         }
-        m_new_face_filament = std::min(m_new_face_filament, filament_count);
-        const std::string preview_label = m_new_face_filament == 0 ? _u8L("Part default") :
-            _u8L("Filament") + " " + std::to_string(m_new_face_filament);
+        m_settings.new_face_filament = std::min(m_settings.new_face_filament, filament_count);
+        const std::string preview_label = m_settings.new_face_filament == 0 ? _u8L("Part default") :
+            _u8L("Filament") + " " + std::to_string(m_settings.new_face_filament);
         if (ImGui::BeginCombo(_u8L("Cavity wall filament").c_str(), preview_label.c_str())) {
-            if (ImGui::Selectable(_u8L("Part default").c_str(), m_new_face_filament == 0)) {
+            if (ImGui::Selectable(_u8L("Part default").c_str(), m_settings.new_face_filament == 0)) {
                 clear_preview();
-                m_new_face_filament = 0;
+                m_settings.new_face_filament = 0;
             }
             for (int filament = 1; filament <= filament_count; ++filament) {
                 const std::string label = _u8L("Filament") + " " + std::to_string(filament);
-                if (ImGui::Selectable(label.c_str(), m_new_face_filament == filament)) {
+                if (ImGui::Selectable(label.c_str(), m_settings.new_face_filament == filament)) {
                     clear_preview();
-                    m_new_face_filament = filament;
+                    m_settings.new_face_filament = filament;
                 }
             }
             ImGui::EndCombo();
         }
 
-        const bool keep_removed_before = m_keep_removed_piece;
-        m_imgui->bbl_checkbox(_L("Keep removed piece as its own object"), m_keep_removed_piece);
-        if (keep_removed_before != m_keep_removed_piece)
-            clear_preview();
+        if (const ModelObject* object = selected_object(); object && count_model_parts(*object) > 1) {
+            const bool cut_all_before = m_settings.cut_all_parts;
+            m_imgui->bbl_checkbox(_L("Cut all parts of the object"), m_settings.cut_all_parts);
+            if (cut_all_before != m_settings.cut_all_parts) {
+                clear_preview();
+                m_polygon_points.clear();
+                m_src.reset();
+                m_selecting_state = MeshBooleanSelectingState::SelectSource;
+            }
+        }
+
+        const std::pair<RemovedPiece, std::string> removed_choices[] = {
+            { RemovedPiece::Parts, _u8L("Keep as parts of this object") },
+            { RemovedPiece::Object, _u8L("Keep as its own object") },
+            { RemovedPiece::Delete, _u8L("Delete") },
+        };
+        if (ImGui::BeginCombo(_u8L("Removed piece").c_str(), removed_choices[static_cast<int>(m_settings.removed_piece)].second.c_str())) {
+            for (const auto& [choice, label] : removed_choices) {
+                if (ImGui::Selectable(label.c_str(), m_settings.removed_piece == choice) && m_settings.removed_piece != choice) {
+                    clear_preview();
+                    m_settings.removed_piece = choice;
+                }
+            }
+            ImGui::EndCombo();
+        }
     }
 
-    bool enable_button = m_src.mv && (m_operation_mode == MeshBooleanOperation::Difference && m_cutter_kind != CutterKind::Mesh ? true : m_tool.mv != nullptr);
-    if (m_operation_mode == MeshBooleanOperation::Difference && m_cutter_kind == CutterKind::Mesh) {
-        const bool delete_input_before = m_diff_delete_input;
-        m_imgui->bbl_checkbox(_L("Delete input"), m_diff_delete_input);
-        if (delete_input_before != m_diff_delete_input)
-            clear_preview();
-    } else if (m_operation_mode == MeshBooleanOperation::Intersection) {
-        const bool delete_input_before = m_inter_delete_input;
-        m_imgui->bbl_checkbox(_L("Delete input"), m_inter_delete_input);
-        if (delete_input_before != m_inter_delete_input)
-            clear_preview();
-    }
+    if (const ModelObject* object = selected_object(); object && object->instances.size() > 1)
+        m_imgui->text(_L("The cut applies to every instance of this object."));
 
     if (m_preview_work) {
-        m_imgui->text(m_preview_work->apply_on_completion ? _L("Computing mesh cut…") : _L("Computing exact geometry preview…"));
+        m_imgui->text(m_preview_work->apply_on_completion ? _L("Cutting…") : _L("Preparing the preview…"));
         if (operate_button(_L("Cancel") + "##cancel_boolean_work", true))
             cancel_preview_work();
     } else if (m_preview) {
-        m_imgui->text(_L("Exact geometry preview. The model changes only when you apply it."));
-        if (m_preview->empty) {
-            if (m_preview->operation == MeshBooleanOperation::Difference) {
-                if (operate_button(_L("Remove target part") + "##apply_empty", true))
-                    apply_preview();
-            } else {
-                m_imgui->text(_L("The Boolean result is empty; there is nothing to apply."));
-            }
+        m_imgui->text(_L("This is a preview. The model changes when you apply it."));
+        if (m_preview->empty()) {
+            if (operate_button(_L("Remove whole part") + "##apply_empty", true))
+                apply_preview();
         } else if (operate_button(_L("Apply") + "##apply_boolean", true)) {
             apply_preview();
         }
         ImGui::SameLine();
         if (operate_button(_L("Cancel") + "##cancel_boolean", true))
             clear_preview();
-    } else if (m_operation_mode == MeshBooleanOperation::Union) {
-        if (operate_button(_L("Preview union") + "##btn", enable_button))
-            create_preview("UNION", true);
-    } else if (m_operation_mode == MeshBooleanOperation::Difference && m_cutter_kind == CutterKind::Brush) {
-        m_imgui->text(_L("Paint a stroke on the model to create a cut preview."));
-    } else if (m_operation_mode == MeshBooleanOperation::Difference && m_cutter_kind == CutterKind::Polygon) {
-        if (operate_button(_L("Preview polygon"), m_polygon_points.size() >= 3))
+    } else if (m_settings.cutter_kind == CutterKind::Polygon) {
+        const bool ready = m_polygon_points.size() >= 3;
+        if (operate_button(_L("Cut") + "##cut_polygon", ready))
+            finish_polygon(true);
+        ImGui::SameLine();
+        if (operate_button(_L("Preview") + "##preview_polygon", ready))
             finish_polygon(false);
-    } else if (m_operation_mode == MeshBooleanOperation::Difference) {
-        if (click_cutter())
-            m_imgui->text(_L("Click the model to remove material inside the cutter. Use Undo to restore it."));
-        if (operate_button(_L("Preview difference") + "##btn", enable_button))
-            create_preview("A_NOT_B", m_cutter_kind == CutterKind::Mesh && m_diff_delete_input);
-    } else if (m_operation_mode == MeshBooleanOperation::Intersection) {
-        if (operate_button(_L("Preview intersection") + "##btn", enable_button))
-            create_preview("INTERSECTION", m_inter_delete_input);
+    } else if (m_settings.cutter_kind == CutterKind::Shape) {
+        const bool ready = m_src.mv && m_tool.mv;
+        if (operate_button(_L("Cut") + "##cut_shape", ready))
+            cut_with_shape(true);
+        ImGui::SameLine();
+        if (operate_button(_L("Preview") + "##preview_shape", ready))
+            cut_with_shape(false);
     }
 
     float win_w = ImGui::GetWindowWidth();
@@ -838,11 +841,62 @@ void GLGizmoMeshBoolean::on_render_input_window(float x, float y, float bottom_l
     ImGuiWrapper::pop_toolbar_style();
 }
 
+void GLGizmoMeshBoolean::render_shape_input()
+{
+    const ModelObject* object = selected_object();
+    if (!object)
+        return;
+
+    // One negative part is the usual case; no need to ask for it.
+    if (!m_tool.mv && !m_preview && !m_preview_work) {
+        const auto last = std::find_if(object->volumes.rbegin(), object->volumes.rend(),
+            [](const ModelVolume* volume) { return volume->is_negative_volume(); });
+        if (last != object->volumes.rend())
+            select_cutter(int(object->volumes.rend() - last) - 1);
+    }
+
+    // Any part can cut, but not the only solid one: nothing would be left to cut.
+    const bool single_part = count_model_parts(*object) == 1;
+    std::vector<int> candidates;
+    for (size_t i = 0; i < object->volumes.size(); ++i)
+        if (!object->volumes[i]->is_model_part() || !single_part)
+            candidates.push_back(int(i));
+    if (!candidates.empty()) {
+        const std::string current = m_tool.mv ? m_tool.mv->name : _u8L("Select");
+        if (ImGui::BeginCombo(_u8L("Cutting shape").c_str(), current.c_str())) {
+            for (int idx : candidates) {
+                const ModelVolume* volume = object->volumes[idx];
+                const std::string label = volume->name + "##cutter" + std::to_string(idx);
+                if (ImGui::Selectable(label.c_str(), volume == m_tool.mv) && volume != m_tool.mv)
+                    select_cutter(idx);
+            }
+            ImGui::EndCombo();
+        }
+    }
+
+    ImGui::AlignTextToFramePadding();
+    m_imgui->text(_L("Add shape"));
+    for (const char* shape : { L("Cube"), L("Cylinder"), L("Sphere"), L("Cone"), L("Torus") }) {
+        ImGui::SameLine();
+        if (m_imgui->button(_(shape) + "##add_shape"))
+            add_shape(shape);
+    }
+    m_imgui->text(_L("The shape is added as a negative part. Move, rotate and scale it into place,"));
+    m_imgui->text(_L("then right-click it and choose \"Cut out of model\"."));
+
+    if (m_tool.mv && m_tool.mv->is_model_part()) {
+        const bool delete_before = m_diff_delete_input;
+        m_imgui->bbl_checkbox(_L("Delete the cutting shape afterwards"), m_diff_delete_input);
+        if (delete_before != m_diff_delete_input)
+            clear_preview();
+    }
+}
+
 bool GLGizmoMeshBoolean::create_preview(const std::string& operation, bool delete_input, bool apply_on_completion)
 {
     clear_preview();
-    const bool primitive_cutter = m_operation_mode == MeshBooleanOperation::Difference && m_cutter_kind != CutterKind::Mesh;
-    if (!m_src.mv || (!primitive_cutter && (!m_tool.mv || m_src.mv == m_tool.mv)))
+    const bool drawn_cutter = m_operation_mode == MeshBooleanOperation::Difference && m_settings.cutter_kind != CutterKind::Shape;
+    if (!m_src.mv || (!drawn_cutter && (!m_tool.mv || m_src.mv == m_tool.mv)))
         return false;
 
     const Selection& selection = m_parent.get_selection();
@@ -850,27 +904,23 @@ bool GLGizmoMeshBoolean::create_preview(const std::string& operation, bool delet
     const int instance_idx = selection.get_instance_idx();
     if (!object || instance_idx < 0 || size_t(instance_idx) >= object->instances.size() ||
         std::find(object->volumes.begin(), object->volumes.end(), m_src.mv) == object->volumes.end() ||
-        (!primitive_cutter && std::find(object->volumes.begin(), object->volumes.end(), m_tool.mv) == object->volumes.end()))
+        (!drawn_cutter && std::find(object->volumes.begin(), object->volumes.end(), m_tool.mv) == object->volumes.end()))
         return false;
 
-    TriangleMesh source_mesh = m_src.mv->mesh();
-    // Boolean inputs and the generated result use model-object coordinates.
-    source_mesh.transform(m_src.trafo, true);
     std::vector<TriangleMesh> tool_meshes;
-    if (primitive_cutter && m_cutter_kind == CutterKind::Brush) {
+    if (drawn_cutter && m_settings.cutter_kind == CutterKind::Brush) {
         tool_meshes = make_brush_cutter_meshes();
     } else {
-        TriangleMesh tool_mesh = primitive_cutter ? make_primitive_cutter_mesh() : m_tool.mv->mesh();
+        TriangleMesh tool_mesh = drawn_cutter ? make_polygon_cutter_mesh() : m_tool.mv->mesh();
         if (!tool_mesh.empty())
             tool_meshes.push_back(std::move(tool_mesh));
     }
     if (tool_meshes.empty()) {
-        if (primitive_cutter && m_cutter_kind == CutterKind::Polygon)
-            wxGetApp().notification_manager()->push_plater_warning_notification(
-                _u8L("Draw a polygon with at least three corners and no crossing edges."));
+        if (drawn_cutter && m_settings.cutter_kind == CutterKind::Polygon)
+            show_warning(_u8L("Draw a polygon with at least three corners and no crossing edges."));
         return false;
     }
-    if (!primitive_cutter)
+    if (!drawn_cutter)
         tool_meshes.front().transform(m_tool.trafo, true);
 
     Preview preview;
@@ -878,37 +928,60 @@ bool GLGizmoMeshBoolean::create_preview(const std::string& operation, bool delet
     preview.object_id = object->id();
     preview.cutter_instance_idx = instance_idx;
     preview.cutter_instance_transform = object->instances[instance_idx]->get_matrix();
-    preview.source_id = m_src.mv->id();
-    preview.primitive_cutter = primitive_cutter;
+    preview.drawn_cutter = drawn_cutter;
     preview.cutter_revision = m_cutter_revision;
-    if (!primitive_cutter)
+    if (!drawn_cutter)
         preview.tool_id = m_tool.mv->id();
-    preview.source_mesh = m_src.mv->mesh_ptr().get();
-    preview.tool_mesh = primitive_cutter ? nullptr : m_tool.mv->mesh_ptr().get();
-    preview.source_config_timestamp = static_cast<const ObjectBase&>(m_src.mv->config).timestamp();
-    preview.source_mmu_timestamp = m_src.mv->mmu_segmentation_facets.timestamp();
-    preview.source_support_timestamp = m_src.mv->supported_facets.timestamp();
-    preview.source_seam_timestamp = m_src.mv->seam_facets.timestamp();
-    preview.source_fuzzy_timestamp = m_src.mv->fuzzy_skin_facets.timestamp();
-    preview.source_transform = m_src.trafo;
-    preview.tool_transform = primitive_cutter ? Transform3d::Identity() : m_tool.trafo;
+    preview.tool_mesh = drawn_cutter ? nullptr : m_tool.mv->mesh_ptr().get();
+    preview.tool_transform = drawn_cutter ? Transform3d::Identity() : m_tool.trafo;
     preview.delete_input = delete_input;
-    preview.keep_removed = m_keep_removed_piece && m_operation_mode == MeshBooleanOperation::Difference && operation == "A_NOT_B";
+    const bool difference = m_operation_mode == MeshBooleanOperation::Difference && operation == "A_NOT_B";
+    preview.removed_piece = difference ? m_settings.removed_piece : RemovedPiece::Delete;
+
+    BoundingBoxf3 tool_bounds;
+    for (const TriangleMesh& tool : tool_meshes)
+        tool_bounds.merge(tool.bounding_box());
+
     auto work = std::make_shared<PreviewWork>();
+    for (const ModelVolume* volume : target_volumes()) {
+        const Transform3d trafo = volume->get_matrix();
+        if (volume->mesh().empty() || (difference && !volume->mesh().transformed_bounding_box(trafo).intersects(tool_bounds)))
+            continue;
+        PreviewPart part;
+        part.id = volume->id();
+        part.source_mesh = volume->mesh_ptr().get();
+        part.config_timestamp = static_cast<const ObjectBase&>(volume->config).timestamp();
+        part.mmu_timestamp = volume->mmu_segmentation_facets.timestamp();
+        part.support_timestamp = volume->supported_facets.timestamp();
+        part.seam_timestamp = volume->seam_facets.timestamp();
+        part.fuzzy_timestamp = volume->fuzzy_skin_facets.timestamp();
+        part.transform = trafo;
+        preview.parts.push_back(std::move(part));
+
+        PartInput input;
+        // Boolean inputs and the generated result use model-object coordinates.
+        input.mesh = volume->mesh();
+        input.mesh.transform(trafo, true);
+        input.name = volume->name;
+        input.filament = std::max(1, volume->extruder_id());
+        if (volume->is_any_painted() && volume->is_model_part()) {
+            input.paint_mesh = volume->mesh_ptr();
+            input.painting.emplace();
+            input.painting->supported = volume->supported_facets.get_data();
+            input.painting->seam = volume->seam_facets.get_data();
+            input.painting->mmu = volume->mmu_segmentation_facets.get_data();
+            input.painting->fuzzy = volume->fuzzy_skin_facets.get_data();
+            input.painting->transform = trafo;
+        }
+        work->part_inputs.push_back(std::move(input));
+    }
+    if (preview.parts.empty()) {
+        show_warning(_u8L("The cutter does not touch the model."));
+        return false;
+    }
     work->snapshot = std::move(preview);
     work->apply_on_completion = apply_on_completion;
-    if (m_src.mv->is_any_painted() && m_src.mv->is_model_part() && !m_src.mv->mesh().empty()) {
-        work->source_paint_mesh = m_src.mv->mesh_ptr();
-        work->saved_painting.emplace();
-        work->saved_painting->supported = m_src.mv->supported_facets.get_data();
-        work->saved_painting->seam = m_src.mv->seam_facets.get_data();
-        work->saved_painting->mmu = m_src.mv->mmu_segmentation_facets.get_data();
-        work->saved_painting->fuzzy = m_src.mv->fuzzy_skin_facets.get_data();
-        work->saved_painting->transform = m_src.trafo;
-    }
-    work->source_filament = m_src.mv->config.has("extruder") ? m_src.mv->config.extruder() : 1;
-    work->new_face_filament = m_new_face_filament;
-    work->source_input = std::move(source_mesh);
+    work->new_face_filament = m_settings.new_face_filament;
     work->tool_inputs = std::move(tool_meshes);
     work->operation = operation;
     // Shows as in progress straight away; if a cancelled worker is still running,
@@ -916,12 +989,125 @@ bool GLGizmoMeshBoolean::create_preview(const std::string& operation, bool delet
     m_preview_work = work;
     if (!start_preview_work(work)) {
         m_preview_work.reset();
-        wxGetApp().notification_manager()->push_plater_warning_notification(warning_text);
+        show_warning(warning_text);
         return false;
     }
     update_busy_cursor();
     m_parent.set_as_dirty();
     m_parent.request_extra_frame();
+    return true;
+}
+
+bool GLGizmoMeshBoolean::compute_part(const PreviewWork& work, const PartInput& input, const std::vector<TriangleMesh>& tools,
+                                      PreviewPart& part, std::vector<PreviewFacetData>& surfaces)
+{
+    using Slic3r::MeshBoolean::mcut::BooleanResult;
+    using SplittingData = TriangleSelector::TriangleSplittingData;
+    const bool difference = work.snapshot.operation == MeshBooleanOperation::Difference;
+    const auto cancelled = [&work]() { return work.cancelled.load(std::memory_order_acquire); };
+    const auto valid = [](const BooleanResult& result) {
+        return result.source_faces.size() == result.mesh.its.indices.size() &&
+               result.source_face_ids.size() == result.mesh.its.indices.size();
+    };
+
+    // Moves the part's paint onto a result mesh. add_volume() centers that mesh, so the paint
+    // has to match the centered one.
+    TriangleSelector::SavedPainting painting;
+    if (input.painting && input.paint_mesh) {
+        painting = *input.painting;
+        painting.mesh = *input.paint_mesh;
+    }
+    const auto remap_all = [&](const BooleanResult& result, const TriangleMesh& centered, const Vec3d& center, PreviewAnnotations& out) {
+        const Transform3d target_transform = Geometry::translation_transform(center);
+        const auto remap = [&](const SplittingData& source, SplittingData& target) {
+            if (!source.bitstream.empty() && !cancelled())
+                target = TriangleSelector::remap_painting(painting.mesh.its, source, centered.its, target_transform, std::nullopt,
+                                                          painting.transform, &result.source_faces, &result.source_face_ids);
+        };
+        remap(painting.supported, out.supported);
+        remap(painting.seam, out.seam);
+        remap(painting.mmu, out.mmu);
+        remap(painting.fuzzy, out.fuzzy);
+    };
+    const auto centered_copy = [](const TriangleMesh& mesh, const Vec3d& center) {
+        TriangleMesh centered = mesh;
+        centered.transform(Geometry::translation_transform(-center), true);
+        return centered;
+    };
+
+    BooleanResult result;
+    const bool success = tools.size() == 1 ?
+        Slic3r::MeshBoolean::mcut::make_boolean(input.mesh, tools.front(), result, work.operation) :
+        work.operation == "A_NOT_B" && subtract_brush_cutters(input.mesh, tools, result);
+    if (!success || !valid(result) || cancelled())
+        return false;
+    if (difference && difference_left_source_unchanged(input.mesh, result)) {
+        part.unchanged = true;
+        return true;
+    }
+    if (result.mesh.empty()) {
+        part.inside_cutter = part.unchanged = work.snapshot.removed_piece == RemovedPiece::Parts;
+        return true;
+    }
+
+    const auto add_surfaces = [&](const TriangleSelector& selector, const SplittingData& mmu, bool removed) {
+        std::vector<EnforcerBlockerType> states = TriangleSelector::extract_used_facet_states(mmu);
+        states.push_back(EnforcerBlockerType::NONE);
+        std::sort(states.begin(), states.end(), [](EnforcerBlockerType lhs, EnforcerBlockerType rhs) {
+            return static_cast<int>(lhs) < static_cast<int>(rhs);
+        });
+        states.erase(std::unique(states.begin(), states.end()), states.end());
+        for (EnforcerBlockerType state : states) {
+            indexed_triangle_set facets = selector.get_facets(state);
+            if (facets.indices.empty())
+                continue;
+            const int filament = state == EnforcerBlockerType::NONE ? input.filament : static_cast<int>(state);
+            surfaces.push_back({ std::move(facets), std::max(1, filament), removed });
+        }
+    };
+
+    // A failure here fails the whole cut, so material the user asked to keep is never lost silently.
+    if (work.snapshot.removed_piece != RemovedPiece::Delete) {
+        BooleanResult removed;
+        if (!intersect_brush_cutters(input.mesh, tools, removed) || !valid(removed) || cancelled())
+            return false;
+        if (!removed.mesh.empty()) {
+            const Vec3d center = removed.mesh.bounding_box().center();
+            const TriangleMesh removed_display = centered_copy(removed.mesh, center);
+            remap_all(removed, removed_display, center, part.removed_annotations);
+            // The piece stays in the object, so the preview shows it too.
+            if (!work.apply_on_completion && work.snapshot.removed_piece == RemovedPiece::Parts) {
+                TriangleSelector removed_selector(removed_display);
+                if (!part.removed_annotations.mmu.bitstream.empty())
+                    removed_selector.deserialize(part.removed_annotations.mmu);
+                add_surfaces(removed_selector, part.removed_annotations.mmu, true);
+            }
+            part.removed_mesh = std::move(removed.mesh);
+        }
+    }
+
+    const Vec3d center = result.mesh.bounding_box().center();
+    const TriangleMesh display_mesh = centered_copy(result.mesh, center);
+    remap_all(result, display_mesh, center, part.annotations);
+    if (cancelled())
+        return false;
+
+    TriangleSelector selector(display_mesh);
+    if (!part.annotations.mmu.bitstream.empty())
+        selector.deserialize(part.annotations.mmu);
+    if (difference && work.new_face_filament > 0) {
+        const EnforcerBlockerType state = static_cast<EnforcerBlockerType>(work.new_face_filament);
+        for (size_t face = 0; face < result.source_faces.size(); ++face)
+            if (!result.source_faces[face])
+                selector.set_facet(static_cast<int>(face), state);
+        part.annotations.mmu = selector.serialize();
+    }
+
+    if (!work.apply_on_completion)
+        add_surfaces(selector, part.annotations.mmu, false);
+    // Keep raw output geometry for Apply. The remapped annotations are stored
+    // alongside it so the committed labels exactly match this preview.
+    part.mesh = std::move(result.mesh);
     return true;
 }
 
@@ -934,93 +1120,30 @@ bool GLGizmoMeshBoolean::start_preview_work(const std::shared_ptr<PreviewWork>& 
         return true;
     work->started = true;
     try {
-        std::thread([work, source_mesh = std::move(work->source_input), tool_meshes = std::move(work->tool_inputs),
-                     operation = work->operation, keep_removed = work->snapshot.keep_removed]() mutable {
+        std::thread([work, inputs = std::move(work->part_inputs), tools = std::move(work->tool_inputs)]() mutable {
             struct WorkerActiveReset {
                 ~WorkerActiveReset() { boolean_preview_worker_active.store(false, std::memory_order_release); }
             } reset_active;
-            Slic3r::MeshBoolean::mcut::BooleanResult result;
-            bool success = false;
-            TriangleMesh removed_piece;
-            try {
-                success = !work->cancelled.load(std::memory_order_acquire) &&
-                          (tool_meshes.size() == 1 ?
-                               Slic3r::MeshBoolean::mcut::make_boolean(source_mesh, tool_meshes.front(), result, operation) :
-                               operation == "A_NOT_B" && subtract_brush_cutters(source_mesh, tool_meshes, result));
-                success = success && result.source_faces.size() == result.mesh.its.indices.size() &&
-                          result.source_face_ids.size() == result.mesh.its.indices.size();
-                // A failure here fails the whole cut, so material the user asked to keep is never lost silently.
-                if (success && keep_removed)
-                    success = compute_removed_piece(source_mesh, tool_meshes, removed_piece, work->cancelled);
-                if (success && !result.mesh.empty() && !work->cancelled.load(std::memory_order_acquire)) {
-                    if (work->saved_painting && work->source_paint_mesh)
-                        work->saved_painting->mesh = *work->source_paint_mesh;
-                    const Vec3d center = result.mesh.bounding_box().center();
-                    TriangleMesh display_mesh = result.mesh;
-                    display_mesh.transform(Geometry::translation_transform(-center), true);
-                    const Transform3d target_transform = Geometry::translation_transform(center);
-                    auto remap = [&](const TriangleSelector::TriangleSplittingData& source) {
-                        if (!work->saved_painting || source.bitstream.empty())
-                            return TriangleSelector::TriangleSplittingData{};
-                        return TriangleSelector::remap_painting(work->saved_painting->mesh.its, source,
-                            display_mesh.its, target_transform, std::nullopt, work->saved_painting->transform,
-                            &result.source_faces, &result.source_face_ids);
-                    };
-
-                    if (!work->cancelled.load(std::memory_order_acquire))
-                        work->annotations.supported = work->saved_painting ? remap(work->saved_painting->supported) :
-                            TriangleSelector::TriangleSplittingData{};
-                    if (!work->cancelled.load(std::memory_order_acquire))
-                        work->annotations.seam = work->saved_painting ? remap(work->saved_painting->seam) :
-                            TriangleSelector::TriangleSplittingData{};
-                    if (!work->cancelled.load(std::memory_order_acquire))
-                        work->annotations.mmu = work->saved_painting ? remap(work->saved_painting->mmu) :
-                            TriangleSelector::TriangleSplittingData{};
-                    if (!work->cancelled.load(std::memory_order_acquire))
-                        work->annotations.fuzzy = work->saved_painting ? remap(work->saved_painting->fuzzy) :
-                            TriangleSelector::TriangleSplittingData{};
-
-                    if (!work->cancelled.load(std::memory_order_acquire)) {
-                        TriangleSelector selector(display_mesh);
-                        if (!work->annotations.mmu.bitstream.empty())
-                            selector.deserialize(work->annotations.mmu);
-                        if (work->snapshot.operation == MeshBooleanOperation::Difference && work->new_face_filament > 0) {
-                            const EnforcerBlockerType state = static_cast<EnforcerBlockerType>(work->new_face_filament);
-                            for (size_t face = 0; face < result.source_faces.size(); ++face)
-                                if (!result.source_faces[face])
-                                    selector.set_facet(static_cast<int>(face), state);
-                            work->annotations.mmu = selector.serialize();
-                        }
-
-                        if (!work->apply_on_completion) {
-                            std::vector<EnforcerBlockerType> states =
-                                TriangleSelector::extract_used_facet_states(work->annotations.mmu);
-                            states.push_back(EnforcerBlockerType::NONE);
-                            std::sort(states.begin(), states.end(), [](EnforcerBlockerType lhs, EnforcerBlockerType rhs) {
-                                return static_cast<int>(lhs) < static_cast<int>(rhs);
-                            });
-                            states.erase(std::unique(states.begin(), states.end()), states.end());
-                            for (EnforcerBlockerType state : states) {
-                                indexed_triangle_set facets = selector.get_facets(state);
-                                if (facets.indices.empty())
-                                    continue;
-                                int filament = state == EnforcerBlockerType::NONE ? work->source_filament : static_cast<int>(state);
-                                work->surfaces.push_back({ std::move(facets), std::max(1, filament) });
-                            }
-                        }
-                    }
+            std::vector<PreviewPart> results(inputs.size());
+            std::vector<std::vector<PreviewFacetData>> surfaces(inputs.size());
+            bool success = true;
+            std::string failed_part;
+            for (size_t i = 0; i < inputs.size() && success; ++i) {
+                try {
+                    success = !work->cancelled.load(std::memory_order_acquire) &&
+                              compute_part(*work, inputs[i], tools, results[i], surfaces[i]);
+                } catch (...) {
+                    success = false;
                 }
-            } catch (...) {
-                success = false;
+                if (!success)
+                    failed_part = inputs[i].name;
+                inputs[i] = PartInput{};
             }
-            work->saved_painting.reset();
             std::lock_guard<std::mutex> lock(work->mutex);
-            if (!work->cancelled.load(std::memory_order_acquire) && success) {
-                work->mesh = std::move(result.mesh);
-                work->removed_mesh = std::move(removed_piece);
-                work->source_faces = std::move(result.source_faces);
-                work->success = true;
-            }
+            work->success = success;
+            work->failed_part = std::move(failed_part);
+            work->results = std::move(results);
+            work->surfaces = std::move(surfaces);
             work->done = true;
         }).detach();
     } catch (...) {
@@ -1039,7 +1162,7 @@ bool GLGizmoMeshBoolean::poll_preview_work()
     if (!work->started) {
         if (!start_preview_work(work)) {
             m_preview_work.reset();
-            wxGetApp().notification_manager()->push_plater_warning_notification(warning_text);
+            show_warning(warning_text);
             m_parent.set_as_dirty();
             return false;
         }
@@ -1059,35 +1182,50 @@ bool GLGizmoMeshBoolean::poll_preview_work()
     m_preview_work.reset();
     if (work->cancelled.load(std::memory_order_acquire))
         return false;
-    if (!work->success || work->source_faces.size() != work->mesh.its.indices.size()) {
-        wxGetApp().notification_manager()->push_plater_warning_notification(warning_text);
+    const auto redraw = [this]() {
         m_parent.set_as_dirty();
         m_parent.request_extra_frame();
+    };
+    if (!work->success || work->results.size() != work->snapshot.parts.size()) {
+        show_warning(work->failed_part.empty() ? warning_text : warning_text + ": " + work->failed_part);
+        redraw();
         return false;
     }
 
     m_preview = std::move(work->snapshot);
     if (!preview_is_current()) {
         m_preview.reset();
-        m_parent.set_as_dirty();
-        m_parent.request_extra_frame();
+        redraw();
         return false;
-    }
-    if (work->apply_on_completion) {
-        m_preview->empty = work->mesh.empty();
-        m_preview->mesh = std::move(work->mesh);
-        m_preview->removed_mesh = std::move(work->removed_mesh);
-        m_preview->annotations = std::move(work->annotations);
-        wxGetApp().notification_manager()->close_plater_warning_notification(warning_text);
-        apply_preview();
-        return true;
     }
 
     Preview preview = std::move(*m_preview);
     m_preview.reset();
-    preview.annotations = std::move(work->annotations);
-    preview.removed_mesh = std::move(work->removed_mesh);
-    finish_preview(std::move(preview), std::move(work->mesh), std::move(work->source_faces), std::move(work->surfaces));
+    for (size_t i = 0; i < preview.parts.size(); ++i) {
+        PreviewPart& part = preview.parts[i];
+        PreviewPart& result = work->results[i];
+        part.unchanged = result.unchanged;
+        part.inside_cutter = result.inside_cutter;
+        part.mesh = std::move(result.mesh);
+        part.annotations = std::move(result.annotations);
+        part.removed_mesh = std::move(result.removed_mesh);
+        part.removed_annotations = std::move(result.removed_annotations);
+    }
+    if (std::all_of(preview.parts.begin(), preview.parts.end(), [](const PreviewPart& part) { return part.unchanged; })) {
+        const bool any_inside = std::any_of(preview.parts.begin(), preview.parts.end(),
+            [](const PreviewPart& part) { return part.inside_cutter; });
+        show_warning(any_inside ? _u8L("The cut only takes whole parts, which are already separate parts of this object.") :
+                                  _u8L("The cutter does not touch the model."));
+        redraw();
+        return false;
+    }
+    close_warning();
+    if (work->apply_on_completion) {
+        m_preview = std::move(preview);
+        apply_preview();
+        return true;
+    }
+    finish_preview(std::move(preview), std::move(work->surfaces));
     return false;
 }
 
@@ -1101,39 +1239,35 @@ void GLGizmoMeshBoolean::cancel_preview_work()
     m_parent.request_extra_frame();
 }
 
-void GLGizmoMeshBoolean::finish_preview(Preview preview, TriangleMesh result_mesh, std::vector<uint8_t> source_faces,
-                                        std::vector<PreviewFacetData> surfaces)
+void GLGizmoMeshBoolean::finish_preview(Preview preview, std::vector<std::vector<PreviewFacetData>> surfaces)
 {
-    preview.empty = result_mesh.empty();
-    preview.source_faces = std::move(source_faces);
-
-    if (!preview.empty) {
+    const std::vector<std::string> filament_colours = wxGetApp().plater()->get_extruder_colors_from_plater_config();
+    for (size_t i = 0; i < preview.parts.size(); ++i) {
+        if (preview.parts[i].mesh.empty())
+            continue;
         // Preview surfaces are built from the centered display mesh. Translate
         // them back to the raw Boolean result's object-space position when drawn.
-        preview.result_center = result_mesh.bounding_box().center();
-        const std::vector<std::string> filament_colours = wxGetApp().plater()->get_extruder_colors_from_plater_config();
-        for (PreviewFacetData& surface : surfaces) {
+        const Vec3d center = preview.parts[i].mesh.bounding_box().center();
+        const Vec3d removed_center = preview.parts[i].removed_mesh.empty() ? Vec3d::Zero().eval() :
+            preview.parts[i].removed_mesh.bounding_box().center();
+        for (PreviewFacetData& surface : surfaces[i]) {
             ColorRGBA color(0.72f, 0.72f, 0.72f, 0.78f);
             if (size_t(surface.filament - 1) < filament_colours.size()) {
                 unsigned char rgba[4] = { 0, 0, 0, 255 };
                 if (BitmapCache::parse_color4(filament_colours[surface.filament - 1], rgba))
                     color = ColorRGBA(float(rgba[0]) / 255.f, float(rgba[1]) / 255.f, float(rgba[2]) / 255.f, 0.78f);
             }
+            // Tint the cut-out piece orange so the cut can be seen while the piece stays in place.
+            if (surface.removed)
+                color = ColorRGBA(0.5f * color.r() + 0.5f, 0.5f * color.g() + 0.25f, 0.5f * color.b(), color.a());
             auto model = std::make_unique<GLModel>();
             model->init_from(surface.facets);
-            m_preview_surfaces.push_back({ std::move(model), color });
+            m_preview_surfaces.push_back({ std::move(model), color, surface.removed ? removed_center : center });
         }
-
-        // Keep raw output geometry for Apply. The remapped annotations are stored
-        // alongside it so the committed labels exactly match this preview.
-        preview.mesh = std::move(result_mesh);
-        preview.source_faces.shrink_to_fit();
     }
 
     m_preview = std::move(preview);
-    if (!m_preview->empty)
-        hide_preview_inputs();
-    wxGetApp().notification_manager()->close_plater_warning_notification(warning_text);
+    hide_preview_inputs();
     m_parent.set_as_dirty();
     m_parent.request_extra_frame();
 }
@@ -1197,9 +1331,13 @@ TriangleMesh GLGizmoMeshBoolean::make_polygon_cutter_mesh() const
     if (cap.size() != size_t(count - 2))
         return {};
 
-    // Unproject the same outline at two planes enclosing the selected part.
+    // Unproject the same outline at two planes enclosing every part to cut.
     // Perspective views produce a tapered cutter that follows the screen outline.
-    const BoundingBoxf3 bounds = m_src.mv->mesh().transformed_bounding_box(view * instance * m_src.trafo);
+    BoundingBoxf3 bounds;
+    for (const ModelVolume* volume : target_volumes())
+        bounds.merge(volume->mesh().transformed_bounding_box(view * instance * volume->get_matrix()));
+    if (!bounds.defined)
+        return {};
     const double front = -std::max(camera.get_near_z() * 0.01, -bounds.max.z() - 1.0);
     const double back = bounds.min.z() - 1.0;
     if (front <= back)
@@ -1236,142 +1374,10 @@ TriangleMesh GLGizmoMeshBoolean::make_polygon_cutter_mesh() const
     return cutter;
 }
 
-TriangleMesh GLGizmoMeshBoolean::make_primitive_cutter_mesh() const
-{
-    const Vec3d size = m_cutter_size.cwiseMax(Vec3d::Constant(0.05));
-    TriangleMesh mesh;
-    Vec3d local_center = Vec3d::Zero();
-    switch (m_cutter_kind) {
-    case CutterKind::Box:
-        mesh = make_cube(size.x(), size.y(), size.z());
-        local_center = size * 0.5;
-        break;
-    case CutterKind::Cube:
-        mesh = make_cube(m_cube_side, m_cube_side, m_cube_side);
-        local_center = Vec3d::Constant(m_cube_side * 0.5);
-        break;
-    case CutterKind::Cylinder:
-        mesh = make_cylinder(size.x() * 0.5, size.z(), PI / 180.0);
-        local_center.z() = size.z() * 0.5;
-        break;
-    case CutterKind::Sphere:
-        mesh = make_sphere(size.x() * 0.5, PI / 36.0);
-        break;
-    case CutterKind::Mesh:
-        return mesh;
-    case CutterKind::Brush: {
-        // One mesh for display; the Boolean uses the pieces one by one.
-        indexed_triangle_set merged;
-        for (const TriangleMesh& piece : make_brush_cutter_meshes())
-            its_merge(merged, piece.its);
-        return TriangleMesh(std::move(merged));
-    }
-    case CutterKind::Polygon:
-        return make_polygon_cutter_mesh();
-    }
-
-    const Eigen::Matrix3d rotation =
-        Eigen::AngleAxisd(m_cutter_rotation.z() * PI / 180.0, Vec3d::UnitZ()).toRotationMatrix() *
-        Eigen::AngleAxisd(m_cutter_rotation.y() * PI / 180.0, Vec3d::UnitY()).toRotationMatrix() *
-        Eigen::AngleAxisd(m_cutter_rotation.x() * PI / 180.0, Vec3d::UnitX()).toRotationMatrix();
-    const Selection& selection = m_parent.get_selection();
-    const int instance_idx = selection.get_instance_idx();
-    const ModelObject* object = m_c ? (m_c->selection_info() ? m_c->selection_info()->model_object() : nullptr) : nullptr;
-    if (!object || instance_idx < 0 || size_t(instance_idx) >= object->instances.size() || !m_src.mv)
-        return TriangleMesh();
-    const Transform3d world_transform = Eigen::Translation3d(m_cutter_position) * rotation * Eigen::Translation3d(-local_center);
-    const Transform3d instance_transform = object->instances[instance_idx]->get_matrix();
-    // Convert the world-space cutter to model-object coordinates, the same frame
-    // used by the transformed source mesh. Do not apply the source volume offset
-    // again: it is already part of m_src.trafo.
-    const Transform3d transform = instance_transform.inverse() * world_transform;
-    mesh.transform(transform, true);
-    return mesh;
-}
-
 std::vector<TriangleMesh> GLGizmoMeshBoolean::make_brush_cutter_meshes() const
 {
     // Smoothed, and split into pieces where the stroke crosses itself; see BrushStroke.hpp.
     return make_brush_stroke_cutters(m_brush_stroke_points, m_brush_radius);
-}
-
-void GLGizmoMeshBoolean::initialize_cutter_position()
-{
-    if (m_cutter_position_initialized || !m_src.mv)
-        return;
-    const Selection& selection = m_parent.get_selection();
-    const int instance_idx = selection.get_instance_idx();
-    const ModelObject* object = m_c ? (m_c->selection_info() ? m_c->selection_info()->model_object() : nullptr) : nullptr;
-    if (!object || instance_idx < 0 || size_t(instance_idx) >= object->instances.size())
-        return;
-
-    TriangleMesh source_mesh = m_src.mv->mesh();
-    source_mesh.transform(m_src.trafo, true);
-    const BoundingBoxf3 bounds = source_mesh.bounding_box();
-    if (!bounds.defined)
-        return;
-    const Vec3d source_center = (bounds.min.cast<double>() + bounds.max.cast<double>()) * 0.5;
-    m_cutter_position = object->instances[instance_idx]->get_matrix() * source_center;
-    m_cutter_position_initialized = true;
-    ++m_cutter_revision;
-}
-
-void GLGizmoMeshBoolean::update_cutter_preview()
-{
-    m_cutter_preview_model.reset();
-    m_cutter_preview_instance_idx = -1;
-    if (m_operation_mode != MeshBooleanOperation::Difference || m_cutter_kind == CutterKind::Mesh ||
-        m_cutter_kind == CutterKind::Brush || m_cutter_kind == CutterKind::Polygon)
-        return;
-    const int instance_idx = m_parent.get_selection().get_instance_idx();
-    const ModelObject* object = m_c->selection_info() ? m_c->selection_info()->model_object() : nullptr;
-    if (!object || instance_idx < 0 || size_t(instance_idx) >= object->instances.size() || !m_src.mv)
-        return;
-    TriangleMesh mesh = make_primitive_cutter_mesh();
-    if (mesh.empty())
-        return;
-    m_cutter_preview_instance_idx = instance_idx;
-    m_cutter_preview_instance_transform = object->instances[instance_idx]->get_matrix();
-    m_cutter_preview_model = std::make_unique<GLModel>();
-    m_cutter_preview_model->init_from(mesh.its);
-    m_cutter_preview_model->set_color(ColorRGBA(0.0f, 0.75f, 0.68f, 0.24f));
-}
-
-void GLGizmoMeshBoolean::render_cutter_preview()
-{
-    if (!m_src.mv || m_cutter_kind == CutterKind::Brush)
-        return;
-    const int instance_idx = m_parent.get_selection().get_instance_idx();
-    const ModelObject* object = m_c->selection_info() ? m_c->selection_info()->model_object() : nullptr;
-    if (!object || instance_idx < 0 || size_t(instance_idx) >= object->instances.size())
-        return;
-    if (!m_cutter_preview_model || m_cutter_preview_instance_idx != instance_idx ||
-        !m_cutter_preview_instance_transform.isApprox(object->instances[instance_idx]->get_matrix()))
-        update_cutter_preview();
-    if (!m_cutter_preview_model)
-        return;
-
-    GLShaderProgram* shader = wxGetApp().get_shader("gouraud_light");
-    if (!shader)
-        return;
-    const Camera& camera = wxGetApp().plater()->get_camera();
-    const Transform3d model_matrix = object->instances[instance_idx]->get_matrix();
-    const Transform3d view_matrix = camera.get_view_matrix();
-    shader->start_using();
-    shader->set_uniform("projection_matrix", camera.get_projection_matrix());
-    shader->set_uniform("view_model_matrix", view_matrix * model_matrix);
-    const Matrix3d view_normal_matrix = view_matrix.matrix().block(0, 0, 3, 3) *
-                                       model_matrix.matrix().block(0, 0, 3, 3).inverse().transpose();
-    shader->set_uniform("view_normal_matrix", view_normal_matrix);
-    shader->set_uniform("emission_factor", 0.2f);
-    glsafe(::glEnable(GL_BLEND));
-    glsafe(::glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA));
-    glsafe(::glEnable(GL_POLYGON_OFFSET_FILL));
-    glsafe(::glPolygonOffset(-1.f, -1.f));
-    m_cutter_preview_model->render();
-    glsafe(::glDisable(GL_POLYGON_OFFSET_FILL));
-    glsafe(::glDisable(GL_BLEND));
-    shader->stop_using();
 }
 
 void GLGizmoMeshBoolean::render_brush_cursor()
@@ -1432,24 +1438,22 @@ bool GLGizmoMeshBoolean::preview_is_current() const
         size_t(instance_idx) >= object->instances.size())
         return false;
 
-    // The selected object may have had volumes removed while the gizmo was
-    // open. Check pointer membership before dereferencing the cached pointers.
-    const auto source_it = std::find(object->volumes.begin(), object->volumes.end(), m_src.mv);
-    if (source_it == object->volumes.end() || int(source_it - object->volumes.begin()) != m_src.volume_idx)
+    if (m_preview->operation != m_operation_mode)
         return false;
+    for (const PreviewPart& part : m_preview->parts) {
+        const ModelVolume* volume = find_volume(*object, part.id);
+        if (!volume || part.source_mesh != volume->mesh_ptr().get() ||
+            part.config_timestamp != static_cast<const ObjectBase&>(volume->config).timestamp() ||
+            part.mmu_timestamp != volume->mmu_segmentation_facets.timestamp() ||
+            part.support_timestamp != volume->supported_facets.timestamp() ||
+            part.seam_timestamp != volume->seam_facets.timestamp() ||
+            part.fuzzy_timestamp != volume->fuzzy_skin_facets.timestamp() ||
+            !part.transform.isApprox(volume->get_matrix()))
+            return false;
+    }
 
-    if (m_preview->operation != m_operation_mode || m_preview->source_id != m_src.mv->id() ||
-        m_preview->source_mesh != m_src.mv->mesh_ptr().get() ||
-        m_preview->source_config_timestamp != static_cast<const ObjectBase&>(m_src.mv->config).timestamp() ||
-        m_preview->source_mmu_timestamp != m_src.mv->mmu_segmentation_facets.timestamp() ||
-        m_preview->source_support_timestamp != m_src.mv->supported_facets.timestamp() ||
-        m_preview->source_seam_timestamp != m_src.mv->seam_facets.timestamp() ||
-        m_preview->source_fuzzy_timestamp != m_src.mv->fuzzy_skin_facets.timestamp() ||
-        !m_preview->source_transform.isApprox(m_src.mv->get_matrix()))
-        return false;
-
-    if (m_preview->primitive_cutter)
-        return m_operation_mode == MeshBooleanOperation::Difference && m_cutter_kind != CutterKind::Mesh &&
+    if (m_preview->drawn_cutter)
+        return m_operation_mode == MeshBooleanOperation::Difference && m_settings.cutter_kind != CutterKind::Shape &&
                m_preview->cutter_revision == m_cutter_revision &&
                m_preview->cutter_instance_idx == instance_idx &&
                m_preview->cutter_instance_transform.isApprox(object->instances[instance_idx]->get_matrix());
@@ -1467,43 +1471,28 @@ void GLGizmoMeshBoolean::apply_preview()
         return;
     }
 
-    if (m_preview->empty) {
-        if (m_preview->operation != MeshBooleanOperation::Difference) {
-            clear_preview();
-            return;
-        }
-        wxGetApp().plater()->take_snapshot(_u8L("Mesh Boolean"));
-        ModelObject* object = m_c->selection_info()->model_object();
-        const int object_idx = m_parent.get_selection().get_object_idx();
-        ModelVolume* tool = m_tool.mv;
-        const bool delete_tool = m_preview->delete_input;
-        const auto source_it = std::find(object->volumes.begin(), object->volumes.end(), m_src.mv);
-        if (source_it == object->volumes.end()) {
-            clear_preview();
-            return;
-        }
-        const int source_index = int(source_it - object->volumes.begin());
-        // Remove the whole target part; if asked, it lives on as its own object.
-        if (m_preview->keep_removed && !m_preview->removed_mesh.empty())
-            add_removed_piece_object(std::move(m_preview->removed_mesh), *object, *m_src.mv);
-        object->delete_volume(source_index);
-        m_src.reset();
-        if (delete_tool) {
-            const auto it = std::find(object->volumes.begin(), object->volumes.end(), tool);
-            if (it != object->volumes.end())
-                object->delete_volume(int(it - object->volumes.begin()));
-            m_tool.reset();
-        }
-        wxGetApp().plater()->changed_mesh(object_idx);
-        m_selecting_state = MeshBooleanSelectingState::SelectSource;
+    ModelObject* object = m_c->selection_info()->model_object();
+    if (m_preview->empty() && m_preview->operation != MeshBooleanOperation::Difference) {
         clear_preview();
         return;
     }
 
-    restore_preview_inputs();
-    generate_new_volume(m_preview->delete_input, m_preview->mesh, std::move(m_preview->annotations),
-                        m_preview->keep_removed ? std::move(m_preview->removed_mesh) : TriangleMesh());
+    // An object needs at least one part left.
+    int parts_left = count_model_parts(*object);
+    for (const PreviewPart& part : m_preview->parts)
+        if (!part.unchanged && part.mesh.empty() && find_volume(*object, part.id)->is_model_part())
+            --parts_left;
+    if (m_preview->delete_input && m_tool.mv && m_tool.mv->is_model_part())
+        --parts_left;
+    if (parts_left <= 0) {
+        clear_preview();
+        show_warning(_u8L("The cut would take away the whole object, so nothing was changed."));
+        return;
+    }
+
+    Preview preview = std::move(*m_preview);
     clear_preview();
+    commit_preview(*object, std::move(preview));
 }
 
 void GLGizmoMeshBoolean::clear_preview()
@@ -1517,7 +1506,8 @@ void GLGizmoMeshBoolean::clear_preview()
 
 void GLGizmoMeshBoolean::hide_preview_inputs()
 {
-    if (!m_preview || m_preview->empty || !m_preview_hidden_volumes.empty())
+    if (!m_preview || !m_preview_hidden_volumes.empty() ||
+        (m_preview->empty() && m_preview->operation != MeshBooleanOperation::Difference))
         return;
     const int object_idx = m_parent.get_selection().get_object_idx();
     ModelObject* object = m_c->selection_info() ? m_c->selection_info()->model_object() : nullptr;
@@ -1535,8 +1525,12 @@ void GLGizmoMeshBoolean::hide_preview_inputs()
             volume->is_active = false;
         }
     };
-    hide_volume(m_src.volume_idx);
-    if (!m_preview->primitive_cutter && m_tool.mv != m_src.mv)
+    for (const PreviewPart& part : m_preview->parts)
+        if (!part.unchanged)
+            for (size_t i = 0; i < object->volumes.size(); ++i)
+                if (object->volumes[i]->id() == part.id)
+                    hide_volume(int(i));
+    if (!m_preview->drawn_cutter)
         hide_volume(m_tool.volume_idx);
 }
 
@@ -1566,7 +1560,7 @@ void GLGizmoMeshBoolean::restore_preview_inputs()
 
 void GLGizmoMeshBoolean::render_preview()
 {
-    if (!m_preview || m_preview->empty || m_preview_surfaces.empty())
+    if (!m_preview || m_preview_surfaces.empty())
         return;
     const ModelObject* object = m_c->selection_info() ? m_c->selection_info()->model_object() : nullptr;
     if (!object)
@@ -1586,8 +1580,7 @@ void GLGizmoMeshBoolean::render_preview()
     glsafe(::glPolygonOffset(-1.f, -1.f));
     std::vector<int> instance_indices;
     for (const HiddenPreviewVolume& hidden : m_preview_hidden_volumes) {
-        if (hidden.volume_idx == m_src.volume_idx &&
-            std::find(instance_indices.begin(), instance_indices.end(), hidden.instance_idx) == instance_indices.end())
+        if (std::find(instance_indices.begin(), instance_indices.end(), hidden.instance_idx) == instance_indices.end())
             instance_indices.push_back(hidden.instance_idx);
     }
     if (instance_indices.empty())
@@ -1595,13 +1588,13 @@ void GLGizmoMeshBoolean::render_preview()
     for (int instance_idx : instance_indices) {
         if (instance_idx < 0 || size_t(instance_idx) >= object->instances.size())
             continue;
-        const Transform3d model_matrix = object->instances[instance_idx]->get_matrix() *
-                                         Geometry::translation_transform(m_preview->result_center);
-        shader->set_uniform("view_model_matrix", view_matrix * model_matrix);
-        const Matrix3d view_normal_matrix = view_matrix.matrix().block(0, 0, 3, 3) *
-                                           model_matrix.matrix().block(0, 0, 3, 3).inverse().transpose();
-        shader->set_uniform("view_normal_matrix", view_normal_matrix);
         for (PreviewSurface& surface : m_preview_surfaces) {
+            const Transform3d model_matrix = object->instances[instance_idx]->get_matrix() *
+                                             Geometry::translation_transform(surface.center);
+            shader->set_uniform("view_model_matrix", view_matrix * model_matrix);
+            const Matrix3d view_normal_matrix = view_matrix.matrix().block(0, 0, 3, 3) *
+                                               model_matrix.matrix().block(0, 0, 3, 3).inverse().transpose();
+            shader->set_uniform("view_normal_matrix", view_normal_matrix);
             surface.model->set_color(surface.color);
             surface.model->render();
         }
@@ -1623,8 +1616,6 @@ void GLGizmoMeshBoolean::on_load(cereal::BinaryInputArchive &ar)
         nullptr : curr_model_object->volumes[m_src.volume_idx];
     m_tool.mv = curr_model_object == nullptr || m_tool.volume_idx < 0 || size_t(m_tool.volume_idx) >= curr_model_object->volumes.size() ?
         nullptr : curr_model_object->volumes[m_tool.volume_idx];
-    initialize_cutter_position();
-    update_cutter_preview();
 }
 
 void GLGizmoMeshBoolean::on_save(cereal::BinaryOutputArchive &ar) const
@@ -1632,114 +1623,174 @@ void GLGizmoMeshBoolean::on_save(cereal::BinaryOutputArchive &ar) const
     ar(m_enable, m_operation_mode, m_selecting_state, m_diff_delete_input, m_inter_delete_input, m_src, m_tool);
 }
 
-void GLGizmoMeshBoolean::add_removed_piece_object(TriangleMesh&& removed_piece, const ModelObject& object, const ModelVolume& source)
+ModelVolume* GLGizmoMeshBoolean::add_removed_part(ModelObject& object, PreviewPart& part, const ModelVolume& source)
 {
-    const int instance_idx = m_parent.get_selection().get_instance_idx();
-    if (removed_piece.empty() || instance_idx < 0 || size_t(instance_idx) >= object.instances.size())
-        return;
+    ModelVolume* volume = object.add_volume(std::move(part.removed_mesh));
+    volume->name = source.name;
+    volume->config.apply(source.config);
+    volume->set_type(source.type());
+    volume->set_material_id(source.material_id());
+    volume->supported_facets.set_data(std::move(part.removed_annotations.supported));
+    volume->seam_facets.set_data(std::move(part.removed_annotations.seam));
+    volume->mmu_segmentation_facets.set_data(std::move(part.removed_annotations.mmu));
+    volume->fuzzy_skin_facets.set_data(std::move(part.removed_annotations.fuzzy));
+    return volume;
+}
 
-    // A one-part object in a scratch model; the plater copies it in and places it on the plate.
-    Model scratch;
+ModelObject* GLGizmoMeshBoolean::build_removed_object(Model& scratch, const ModelObject& object, Preview& preview) const
+{
+    const int instance_idx = preview.cutter_instance_idx;
+    if (instance_idx < 0 || size_t(instance_idx) >= object.instances.size())
+        return nullptr;
+
     ModelObject* piece = scratch.add_object();
     piece->name = object.name + " - removed";
     piece->input_file = object.input_file;
     piece->config.apply(object.config);
-    ModelVolume* volume = piece->add_volume(std::move(removed_piece));
-    volume->name = source.name + " - removed";
-    volume->config.apply(source.config);
-    volume->set_material_id(source.material_id());
-    // Same instance placement as the source, so the piece starts exactly where it was cut out.
-    piece->add_instance(*object.instances[instance_idx]);
 
-    wxGetApp().plater()->add_model_objects({ piece });
+    BoundingBoxf3 bounds;
+    for (PreviewPart& part : preview.parts) {
+        const ModelVolume* source = find_volume(object, part.id);
+        if (part.unchanged || !source)
+            continue;
+        ModelVolume* volume = nullptr;
+        if (part.mesh.empty()) {
+            // The whole part goes. Copy it as it is, so text stays editable text and paint is untouched.
+            volume = piece->add_volume(*source);
+        } else if (!part.removed_mesh.empty()) {
+            volume = add_removed_part(*piece, part, *source);
+        } else {
+            continue;
+        }
+        bounds.merge(volume->mesh().transformed_bounding_box(volume->get_matrix()));
+    }
+    if (count_model_parts(*piece) == 0)
+        return nullptr;
+
+    // Negative parts, modifiers and support blockers go along where they overlap the piece, or it
+    // would print differently from how it did before the cut.
+    for (const ModelVolume* volume : object.volumes)
+        if (!volume->is_model_part() && volume->id() != preview.tool_id &&
+            volume->mesh().transformed_bounding_box(volume->get_matrix()).intersects(bounds))
+            piece->add_volume(*volume);
+
+    // Same instance placement as the source, so the piece starts exactly where it was cut out.
+    ModelInstance* instance = piece->add_instance(*object.instances[instance_idx]);
+    if (piece->volumes.size() == 1) {
+        // A lone part is selected as a whole object, which ignores its own transform; move that to the instance.
+        ModelVolume* volume = piece->volumes.front();
+        instance->set_transformation(Geometry::Transformation(instance->get_matrix() * volume->get_matrix()));
+        volume->set_transformation(Geometry::Transformation());
+        move_single_part_config_to_object(*piece);
+    }
+    return piece;
 }
 
-void GLGizmoMeshBoolean::generate_new_volume(bool delete_input, const TriangleMesh& mesh_result, PreviewAnnotations&& annotations,
-                                             TriangleMesh&& removed_piece) {
-    ModelObject* curr_model_object = m_c && m_c->selection_info() ? m_c->selection_info()->model_object() : nullptr;
+void GLGizmoMeshBoolean::commit_preview(ModelObject& object, Preview&& preview)
+{
     const int object_idx = m_parent.get_selection().get_object_idx();
-    if (!curr_model_object || mesh_result.empty() || !m_src.mv || m_src.volume_idx < 0 ||
-        size_t(m_src.volume_idx) >= curr_model_object->volumes.size() ||
-        curr_model_object->volumes[m_src.volume_idx] != m_src.mv)
-        return;
+    const size_t volumes_before = object.volumes.size();
 
-    wxGetApp().plater()->take_snapshot("Mesh Boolean");
+    // One snapshot, so one Undo takes back every part and the new object together.
+    wxGetApp().plater()->take_snapshot("Advanced Cut");
 
-    ModelVolume* old_volume = m_src.mv;
-    ModelVolume* tool_volume = m_tool.mv;
+    // Needs the original parts, so before they are replaced.
+    Model scratch;
+    ModelObject* removed_object = preview.removed_piece == RemovedPiece::Object ? build_removed_object(scratch, object, preview) : nullptr;
 
-    // generate new volume
-    ModelVolume* new_volume = curr_model_object->add_volume(mesh_result);
-
-    // assign to new_volume from old_volume
     std::string suffix;
-    switch (m_operation_mode)
+    switch (preview.operation)
     {
     case MeshBooleanOperation::Union:
-        suffix = "union";
+        suffix = " - union";
         break;
     case MeshBooleanOperation::Difference:
-        suffix = "difference";
+        suffix = " - cut";
         break;
     case MeshBooleanOperation::Intersection:
-        suffix = "intersection";
+        suffix = " - intersection";
+        break;
+    default:
         break;
     }
-    new_volume->name = old_volume->name + " - " + suffix;
-    new_volume->set_new_unique_id();
-    new_volume->config.apply(old_volume->config);
-    new_volume->set_type(old_volume->type());
-    new_volume->set_material_id(old_volume->material_id());
-    // add_volume centers the object-space result and records that center in the
-    // new volume transform. Reusing the source offset here would shift the cut.
-    new_volume->supported_facets.set_data(std::move(annotations.supported));
-    new_volume->seam_facets.set_data(std::move(annotations.seam));
-    new_volume->mmu_segmentation_facets.set_data(std::move(annotations.mmu));
-    new_volume->fuzzy_skin_facets.set_data(std::move(annotations.fuzzy));
-    //Vec3d translate_z = { 0,0, (new_volume->source.mesh_offset - old_volume->source.mesh_offset).z() };
-    //new_volume->translate(new_volume->get_transformation().get_matrix_no_offset() * translate_z);
-    //new_volume->supported_facets.assign(old_volume->supported_facets);
-    //new_volume->seam_facets.assign(old_volume->seam_facets);
-    //new_volume->mmu_segmentation_facets.assign(old_volume->mmu_segmentation_facets);
 
-    // Done inside this snapshot so one Undo takes back the cut and the new object together.
-    // Needs old_volume, so before it is deleted. The new volume is selected again at the end,
-    // which hands the selection back from the new object.
-    if (!removed_piece.empty())
-        add_removed_piece_object(std::move(removed_piece), *curr_model_object, *old_volume);
-
-    // delete old_volume
-    std::swap(curr_model_object->volumes[m_src.volume_idx], curr_model_object->volumes.back());
-    curr_model_object->delete_volume(curr_model_object->volumes.size() - 1);
-
-    if (delete_input) {
-        std::vector<ItemForDelete> items;
-        const auto tool_it = std::find(curr_model_object->volumes.begin(), curr_model_object->volumes.end(), tool_volume);
-        if (tool_it != curr_model_object->volumes.end()) {
-            items.emplace_back(ItemType::itVolume, object_idx, int(tool_it - curr_model_object->volumes.begin()));
-            wxGetApp().obj_list()->delete_from_model_and_list(items);
+    std::vector<const ModelVolume*> to_delete;
+    for (PreviewPart& part : preview.parts) {
+        ModelVolume* old_volume = find_volume(object, part.id);
+        if (part.unchanged || !old_volume)
+            continue;
+        if (part.mesh.empty()) {
+            to_delete.push_back(old_volume);
+            continue;
         }
+        // add_volume centers the object-space result and records that center in the
+        // new volume transform. Reusing the source offset here would shift the cut.
+        ModelVolume* new_volume = object.add_volume(std::move(part.mesh));
+        const bool has_suffix = old_volume->name.size() >= suffix.size() &&
+            old_volume->name.compare(old_volume->name.size() - suffix.size(), suffix.size(), suffix) == 0;
+        new_volume->name = has_suffix ? old_volume->name : old_volume->name + suffix;
+        new_volume->set_new_unique_id();
+        new_volume->config.apply(old_volume->config);
+        new_volume->set_type(old_volume->type());
+        new_volume->set_material_id(old_volume->material_id());
+        new_volume->supported_facets.set_data(std::move(part.annotations.supported));
+        new_volume->seam_facets.set_data(std::move(part.annotations.seam));
+        new_volume->mmu_segmentation_facets.set_data(std::move(part.annotations.mmu));
+        new_volume->fuzzy_skin_facets.set_data(std::move(part.annotations.fuzzy));
+
+        size_t added = 1;
+        if (preview.removed_piece == RemovedPiece::Parts && !part.removed_mesh.empty()) {
+            add_removed_part(object, part, *old_volume)->name += " - removed";
+            ++added;
+        }
+
+        // Take the old part's place in the list. Where parts overlap, the later one wins, so text set
+        // into a body has to stay after both halves of that body.
+        const auto old_it = std::find(object.volumes.begin(), object.volumes.end(), old_volume);
+        const size_t old_idx = size_t(old_it - object.volumes.begin());
+        std::rotate(old_it + 1, object.volumes.end() - added, object.volumes.end());
+        object.delete_volume(old_idx);
     }
+    if (preview.delete_input && m_tool.mv)
+        to_delete.push_back(m_tool.mv);
+    for (const ModelVolume* volume : to_delete)
+        delete_volume(object, volume);
 
-    //bool sinking = curr_model_object->bounding_box().min.z() < SINKING_Z_THRESHOLD;
-    //if (!sinking)
-    //    curr_model_object->ensure_on_bed();
-    //curr_model_object->sort_volumes(true);
-
-    wxGetApp().plater()->changed_mesh(object_idx);
-    wxGetApp().obj_list()->select_item([this, new_volume]() {
-        wxDataViewItem sel_item;
-
-        wxDataViewItemArray items = wxGetApp().obj_list()->reorder_volumes_and_get_selection(m_parent.get_selection().get_object_idx(), [new_volume](const ModelVolume* volume) { return volume == new_volume; });
-        if (!items.IsEmpty())
-            sel_item = items.front();
-
-        return sel_item;
-        });
-
+    // The old parts are gone; nothing may point at them while the scene reloads.
     m_src.reset();
     m_tool.reset();
     m_selecting_state = MeshBooleanSelectingState::SelectSource;
+
+    const bool one_part_left = volumes_before > 1 && object.volumes.size() == 1;
+    if (one_part_left)
+        move_single_part_config_to_object(object);
+
+    wxGetApp().plater()->changed_mesh(object_idx);
+    if (removed_object)
+        wxGetApp().plater()->add_model_objects({ removed_object });
+
+    // Rebuild the object's rows and keep the whole object selected, ready for the next cut.
+    ObjectList* list = wxGetApp().obj_list();
+    list->select_item([list, object_idx, one_part_left, &object]() {
+        ObjectDataViewModel* rows = list->GetModel();
+        if (object.volumes.size() > 1) {
+            list->reorder_volumes_and_get_selection(object_idx);
+        } else if (one_part_left) {
+            list->add_volumes_to_object_in_list(object_idx);
+            rows->SetExtruder(wxString::Format("%d", object.config.has("extruder") ? object.config.extruder() : 1),
+                              rows->GetItemById(object_idx));
+            list->changed_object(object_idx);
+        }
+        return rows->GetItemById(object_idx);
+    });
+
+    // A cut from the right-click menu is done; the tool was only open to make it.
+    if (m_menu_cut)
+        wxGetApp().CallAfter([]() {
+            GLGizmosManager& gizmos = wxGetApp().plater()->get_view3D_canvas3D()->get_gizmos_manager();
+            if (gizmos.get_current_type() == GLGizmosManager::MeshBoolean)
+                gizmos.reset_all_states();
+        });
 }
 
 

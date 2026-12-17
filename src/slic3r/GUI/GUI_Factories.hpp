@@ -135,6 +135,8 @@ private:
     wxMenuItem* append_menu_item_layers_editing(wxMenu* menu);
     wxMenuItem* append_menu_item_settings(wxMenu* menu);
     wxMenuItem* append_menu_item_change_type(wxMenu* menu);
+    // Only on negative parts: turns the shape into a real cut.
+    void        append_menu_item_cut_out_of_model(wxMenu* menu);
     wxMenuItem* append_menu_item_instance_to_object(wxMenu* menu);
     wxMenuItem* append_menu_item_printable(wxMenu* menu);
     wxMenuItem* append_menu_item_auto_drop(wxMenu* menu);

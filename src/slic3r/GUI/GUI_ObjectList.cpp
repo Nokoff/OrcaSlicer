@@ -2490,8 +2490,8 @@ void ObjectList::load_generic_subobject(const std::string& type_name, const Mode
     //BBS Switch to Objects List after add a modifier
     wxGetApp().params_panel()->switch_to_object(true);
 
-    //Show Dialog
-    if (wxGetApp().app_config->get("do_not_show_modifer_tips").empty()) {
+    // A negative part has no settings to edit.
+    if (type != ModelVolumeType::NEGATIVE_VOLUME && wxGetApp().app_config->get("do_not_show_modifer_tips").empty()) {
         TipsDialog dlg(wxGetApp().mainframe, _L("Add Modifier"), _L("Switch to per-object setting mode to edit modifier settings."), "do_not_show_modifer_tips");
         dlg.ShowModal();
     }

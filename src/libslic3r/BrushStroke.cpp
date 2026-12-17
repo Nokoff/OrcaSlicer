@@ -211,6 +211,19 @@ std::vector<TriangleMesh> make_brush_stroke_cutters(const std::vector<Vec3d> &st
     return pieces;
 }
 
+// result was computed from the mesh of previous; make its provenance refer to the source of previous.
+static void trace_to_source(MeshBoolean::mcut::BooleanResult &result, const MeshBoolean::mcut::BooleanResult &previous)
+{
+    for (size_t face = 0; face < result.source_faces.size(); ++face) {
+        if (!result.source_faces[face])
+            continue;
+        const size_t id = result.source_face_ids[face];
+        const bool known = id < previous.source_faces.size();
+        result.source_faces[face]    = known ? previous.source_faces[id] : 0;
+        result.source_face_ids[face] = known ? previous.source_face_ids[id] : MeshBoolean::mcut::no_source_face;
+    }
+}
+
 bool subtract_brush_cutters(const TriangleMesh &source, const std::vector<TriangleMesh> &cutters,
                             MeshBoolean::mcut::BooleanResult &result)
 {
@@ -225,21 +238,55 @@ bool subtract_brush_cutters(const TriangleMesh &source, const std::vector<Triang
         if (!make_boolean(result.mesh, cutters[i], next, "A_NOT_B"))
             return false;
         // Faces of the previous result trace back through it to the original source.
-        for (size_t face = 0; face < next.source_faces.size(); ++face) {
-            if (!next.source_faces[face])
-                continue;
-            const size_t previous = next.source_face_ids[face];
-            if (previous >= result.source_faces.size()) {
-                next.source_faces[face]    = 0;
-                next.source_face_ids[face] = no_source_face;
-                continue;
-            }
-            next.source_faces[face]    = result.source_faces[previous];
-            next.source_face_ids[face] = result.source_face_ids[previous];
-        }
+        trace_to_source(next, result);
         result = std::move(next);
     }
     return true;
+}
+
+bool intersect_brush_cutters(const TriangleMesh &source, const std::vector<TriangleMesh> &cutters,
+                             MeshBoolean::mcut::BooleanResult &result)
+{
+    using namespace MeshBoolean::mcut;
+    result = {};
+    if (cutters.empty())
+        return false;
+    indexed_triangle_set merged;
+    BooleanResult remaining; // What the earlier cutters left; unused for the first one.
+    for (size_t i = 0; i < cutters.size(); ++i) {
+        const TriangleMesh &target = i == 0 ? source : remaining.mesh;
+        if (target.empty())
+            break;
+        BooleanResult piece;
+        if (!make_boolean(target, cutters[i], piece, "INTERSECTION"))
+            return false;
+        if (i > 0)
+            trace_to_source(piece, remaining);
+        its_merge(merged, piece.mesh.its);
+        result.source_faces.insert(result.source_faces.end(), piece.source_faces.begin(), piece.source_faces.end());
+        result.source_face_ids.insert(result.source_face_ids.end(), piece.source_face_ids.begin(), piece.source_face_ids.end());
+        if (i + 1 < cutters.size()) {
+            BooleanResult rest;
+            if (!make_boolean(target, cutters[i], rest, "A_NOT_B"))
+                return false;
+            if (i > 0)
+                trace_to_source(rest, remaining);
+            remaining = std::move(rest);
+        }
+    }
+    result.mesh = TriangleMesh(std::move(merged));
+    return result.source_faces.size() == result.mesh.its.indices.size();
+}
+
+bool difference_left_source_unchanged(const TriangleMesh &source, const MeshBoolean::mcut::BooleanResult &result)
+{
+    if (std::find(result.source_faces.begin(), result.source_faces.end(), uint8_t(0)) != result.source_faces.end())
+        return false;
+    std::vector<bool> kept(source.its.indices.size(), false);
+    for (size_t id : result.source_face_ids)
+        if (id < kept.size())
+            kept[id] = true;
+    return std::find(kept.begin(), kept.end(), false) == kept.end();
 }
 
 } // namespace Slic3r

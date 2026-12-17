@@ -22,6 +22,15 @@ std::vector<TriangleMesh> make_brush_stroke_cutters(const std::vector<Vec3d> &st
 bool subtract_brush_cutters(const TriangleMesh &source, const std::vector<TriangleMesh> &cutters,
                             MeshBoolean::mcut::BooleanResult &result);
 
+// The material subtract_brush_cutters() takes away: source clipped to the cutters. Each cutter is
+// clipped against what the earlier ones left, so the pieces do not overlap. Face provenance refers
+// to source. An empty mesh with a true return means the cutters touch nothing.
+bool intersect_brush_cutters(const TriangleMesh &source, const std::vector<TriangleMesh> &cutters,
+                             MeshBoolean::mcut::BooleanResult &result);
+
+// True if a difference took nothing away: no face came from the cutter and every source face is still there.
+bool difference_left_source_unchanged(const TriangleMesh &source, const MeshBoolean::mcut::BooleanResult &result);
+
 // Stroke resampled at even spacing and smoothed over the brush radius. Exposed for tests.
 std::vector<Vec3d> smooth_brush_path(const std::vector<Vec3d> &stroke, double radius);
 

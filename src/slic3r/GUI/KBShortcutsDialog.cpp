@@ -253,7 +253,7 @@ void KBShortcutsDialog::fill_shortcuts()
             { "S", L("Gizmo scale") },
             { "F", L("Gizmo place face on bed") },
             { "C", L("Gizmo cut") },
-            { "B", L("Gizmo mesh boolean") },
+            { "B", L("Gizmo advanced cut") },
             { "H", L("Gizmo FDM paint-on fuzzy skin") },
             { "L", L("Gizmo SLA support points") },
             { "P", L("Gizmo FDM paint-on seam") },

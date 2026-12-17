@@ -235,6 +235,9 @@ public:
 
     void refresh_on_off_state();
     void reset_all_states();
+    // Right-click menus are off while a gizmo is open, except when placing a negative part:
+    // its menu is where the shape is cut out of the model.
+    bool allows_context_menu() const;
     bool open_gizmo(EType type);
     bool check_gizmos_closed_except(EType) const;
 

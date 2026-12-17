@@ -1086,6 +1086,8 @@ bool do_boolean(McutMesh& srcMesh, const McutMesh& cutMesh, const std::string& b
     else if (boolean_opts == "INTERSECTION") {
         for (size_t i = 0; i < src_parts.size(); i++) {
             for (size_t j = 0; j < cut_parts.size(); j++) {
+                if (!TriangleMesh(src_parts[i]).bounding_box().intersects(TriangleMesh(cut_parts[j]).bounding_box()))
+                    continue;
                 auto src_part = triangle_mesh_to_mcut(src_parts[i]);
                 src_part->source_faces = src_part_classes[i];
                 src_part->source_face_ids = src_part_face_ids[i];
@@ -1463,7 +1465,7 @@ bool make_boolean(const TriangleMesh& src_mesh_in, const TriangleMesh& cut_mesh_
         std::iota(srcMesh.source_face_ids.begin(), srcMesh.source_face_ids.end(), size_t(0));
     }
     cutMesh.source_face_ids.assign(cutMesh.faceSizesArray.size(), no_source_face);
-    if (boolean_opts == "A_NOT_B") {
+    if (boolean_opts == "A_NOT_B" || boolean_opts == "INTERSECTION") {
         McutMesh repaired;
         if (prepare_difference_source(src_mesh.its, repaired)) {
             // Its face IDs index src_mesh; map them back to the caller's faces.

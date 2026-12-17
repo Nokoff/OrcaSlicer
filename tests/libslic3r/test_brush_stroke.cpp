@@ -1,4 +1,5 @@
-﻿#include <catch2/catch_test_macros.hpp>
+﻿#include <catch2/catch_approx.hpp>
+#include <catch2/catch_test_macros.hpp>
 
 #include <cmath>
 #include <random>
@@ -7,6 +8,7 @@
 #include "libslic3r/MeshBoolean.hpp"
 
 using namespace Slic3r;
+using Catch::Approx;
 
 namespace {
 
@@ -139,4 +141,82 @@ TEST_CASE("Smoothed brush path stays near the stroke ends", "[MeshBoolean][Brush
     // Ends move inward by less than the brush radius, so the cut still reaches them.
     CHECK((path.front() - stroke.front()).norm() < 1.5);
     CHECK((path.back() - stroke.back()).norm() < 1.5);
+}
+
+TEST_CASE("Brush cut and removed piece add up to the source", "[MeshBoolean][Brush]")
+{
+    const TriangleMesh cube = make_cube(20., 20., 20.);
+    std::vector<Vec3d> stroke = zigzag_stroke();
+    for (Vec3d &p : stroke)
+        p += Vec3d(5., 8., 20.);
+    const std::vector<TriangleMesh> cutters = make_brush_stroke_cutters(stroke, 3.);
+    REQUIRE(cutters.size() >= 2);
+
+    MeshBoolean::mcut::BooleanResult rest, removed;
+    REQUIRE(subtract_brush_cutters(cube, cutters, rest));
+    REQUIRE(intersect_brush_cutters(cube, cutters, removed));
+    CHECK(its_volume(removed.mesh.its) > 1.);
+    CHECK(its_volume(rest.mesh.its) + its_volume(removed.mesh.its) == Approx(its_volume(cube.its)).epsilon(1e-3));
+    REQUIRE(removed.source_faces.size() == removed.mesh.its.indices.size());
+    REQUIRE(removed.source_face_ids.size() == removed.mesh.its.indices.size());
+    size_t from_source = 0;
+    for (size_t face = 0; face < removed.source_faces.size(); ++face)
+        if (removed.source_faces[face]) {
+            ++from_source;
+            CHECK(removed.source_face_ids[face] < cube.its.indices.size());
+        }
+    CHECK(from_source > 0);
+    CHECK_FALSE(difference_left_source_unchanged(cube, rest));
+}
+
+TEST_CASE("One cutter cuts both a body and the lettering standing on it", "[MeshBoolean]")
+{
+    using namespace MeshBoolean::mcut;
+    const TriangleMesh body = make_cube(40., 20., 10.);
+    // Two separate letters in one part, sunk 0.5 mm into the top of the body.
+    indexed_triangle_set letters;
+    for (double x : { 5., 25. }) {
+        TriangleMesh letter = make_cube(8., 8., 2.);
+        letter.translate(float(x), 6.f, 9.5f);
+        its_merge(letters, letter.its);
+    }
+    const TriangleMesh text(std::move(letters));
+
+    // Cuts through the body and takes the whole first letter.
+    TriangleMesh cutter = make_cube(16., 30., 30.);
+    cutter.translate(-1.f, -5.f, -5.f);
+
+    BooleanResult rest, removed;
+    REQUIRE(make_boolean(body, cutter, rest, "A_NOT_B"));
+    CHECK(its_volume(rest.mesh.its) == Approx(25. * 20. * 10.).epsilon(1e-3));
+    CHECK_FALSE(difference_left_source_unchanged(body, rest));
+    REQUIRE(intersect_brush_cutters(body, { cutter }, removed));
+    CHECK(its_volume(removed.mesh.its) == Approx(15. * 20. * 10.).epsilon(1e-3));
+
+    // A whole letter goes without any new wall, which must still count as a change.
+    REQUIRE(make_boolean(text, cutter, rest, "A_NOT_B"));
+    CHECK(its_volume(rest.mesh.its) == Approx(8. * 8. * 2.).epsilon(1e-3));
+    CHECK_FALSE(difference_left_source_unchanged(text, rest));
+    REQUIRE(intersect_brush_cutters(text, { cutter }, removed));
+    CHECK(its_volume(removed.mesh.its) == Approx(8. * 8. * 2.).epsilon(1e-3));
+}
+
+TEST_CASE("A cutter that misses a part leaves it unchanged", "[MeshBoolean]")
+{
+    using namespace MeshBoolean::mcut;
+    // An L shape: its bounds contain the cutter, its material does not.
+    TriangleMesh upright = make_cube(5., 20., 20.);
+    TriangleMesh foot    = make_cube(10., 20., 5.);
+    foot.translate(10.f, 0.f, 0.f);
+    indexed_triangle_set its = upright.its;
+    its_merge(its, foot.its);
+    const TriangleMesh part(std::move(its));
+    TriangleMesh cutter = make_cube(4., 4., 4.);
+    cutter.translate(12.f, 8.f, 12.f);
+
+    BooleanResult rest, removed;
+    REQUIRE(make_boolean(part, cutter, rest, "A_NOT_B"));
+    CHECK(difference_left_source_unchanged(part, rest));
+    REQUIRE(intersect_brush_cutters(part, { cutter }, removed));
+    CHECK(removed.mesh.empty());
 }

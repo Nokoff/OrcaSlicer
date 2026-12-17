@@ -18,6 +18,7 @@
 #include "PartPlate.hpp"
 #include "Gizmos/GLGizmoEmboss.hpp"
 #include "Gizmos/GLGizmoSVG.hpp"
+#include "Gizmos/GLGizmoMeshBoolean.hpp"
 
 #include <boost/algorithm/string.hpp>
 #include "slic3r/GUI/Tab.hpp"
@@ -1820,6 +1821,7 @@ wxMenu* MenuFactory::part_menu()
     append_menu_items_convert_unit(&m_part_menu);
     append_menu_item_change_filament(&m_part_menu);
     append_menu_item_per_object_settings(&m_part_menu);
+    append_menu_item_cut_out_of_model(&m_part_menu);
     return &m_part_menu;
 }
 
@@ -1827,6 +1829,7 @@ wxMenu* MenuFactory::text_part_menu()
 {
     append_menu_item_change_filament(&m_text_part_menu);
     append_menu_item_per_object_settings(&m_text_part_menu);
+    append_menu_item_cut_out_of_model(&m_text_part_menu);
 
     return &m_text_part_menu;
 }
@@ -1835,6 +1838,7 @@ wxMenu *MenuFactory::svg_part_menu()
 {
     append_menu_item_change_filament(&m_svg_part_menu);
     append_menu_item_per_object_settings(&m_svg_part_menu);
+    append_menu_item_cut_out_of_model(&m_svg_part_menu);
 
     return &m_svg_part_menu;
 }
@@ -2085,6 +2089,32 @@ void MenuFactory::append_menu_item_per_object_settings(wxMenu* menu)
             Selection& selection = plater()->canvas3D()->get_selection();
             return selection.is_single_full_object() || selection.is_single_full_instance() || selection.is_single_volume();
         }, m_parent);
+}
+
+void MenuFactory::append_menu_item_cut_out_of_model(wxMenu* menu)
+{
+    const wxString name = _L("Cut out of model");
+    const int old_id = menu->FindItem(name);
+    if (old_id != wxNOT_FOUND)
+        menu->Destroy(old_id);
+
+    const ModelVolume* volume = obj_list()->get_selected_model_volume();
+    if (!volume || !volume->is_negative_volume())
+        return;
+
+    using RemovedPiece = GLGizmoMeshBoolean::RemovedPiece;
+    wxMenu* sub_menu = new wxMenu();
+    const auto append = [&](const wxString& label, const wxString& description, RemovedPiece removed_piece) {
+        append_menu_item(sub_menu, wxID_ANY, label, description,
+            [removed_piece](wxCommandEvent&) { GLGizmoMeshBoolean::cut_with_selected_part(removed_piece); }, "", menu);
+    };
+    append(_L("Keep removed piece as parts"), _L("Cut the shape out and keep the removed piece in this object"), RemovedPiece::Parts);
+    append(_L("Keep removed piece as its own object"), _L("Cut the shape out and make the removed piece a separate object"), RemovedPiece::Object);
+    append(_L("Delete removed piece"), _L("Cut the shape out and delete the removed piece"), RemovedPiece::Delete);
+
+    wxMenuItem* item = new wxMenuItem(menu, wxID_ANY, name, _L("Cut this shape out of every part it touches"));
+    item->SetSubMenu(sub_menu);
+    menu->Insert(0, item);
 }
 
 void MenuFactory::append_menu_item_change_filament(wxMenu* menu)

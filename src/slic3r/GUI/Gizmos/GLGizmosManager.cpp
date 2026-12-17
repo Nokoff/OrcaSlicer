@@ -187,7 +187,7 @@ void GLGizmosManager::switch_gizmos_icon_filename()
             gizmo->set_icon_filename(m_is_dark ? "toolbar_fuzzy_skin_paint_dark.svg" : "toolbar_fuzzy_skin_paint.svg");
             break;
         case(EType::MeshBoolean):
-            gizmo->set_icon_filename(m_is_dark ? "toolbar_meshboolean_dark.svg" : "toolbar_meshboolean.svg");
+            gizmo->set_icon_filename(m_is_dark ? "toolbar_advanced_cut_dark.svg" : "toolbar_advanced_cut.svg");
             break;
         case (EType::Measure):
             gizmo->set_icon_filename(m_is_dark ? "toolbar_measure_dark.svg" : "toolbar_measure.svg");
@@ -229,7 +229,7 @@ bool GLGizmosManager::init()
     m_gizmos.emplace_back(new GLGizmoScale3D(m_parent, m_is_dark ? "toolbar_scale_dark.svg" : "toolbar_scale.svg", EType::Scale, &m_object_manipulation));
     m_gizmos.emplace_back(new GLGizmoFlatten(m_parent, m_is_dark ? "toolbar_flatten_dark.svg" : "toolbar_flatten.svg", EType::Flatten));
     m_gizmos.emplace_back(new GLGizmoCut3D(m_parent, m_is_dark ? "toolbar_cut_dark.svg" : "toolbar_cut.svg", EType::Cut));
-    m_gizmos.emplace_back(new GLGizmoMeshBoolean(m_parent, m_is_dark ? "toolbar_meshboolean_dark.svg" : "toolbar_meshboolean.svg", EType::MeshBoolean));
+    m_gizmos.emplace_back(new GLGizmoMeshBoolean(m_parent, m_is_dark ? "toolbar_advanced_cut_dark.svg" : "toolbar_advanced_cut.svg", EType::MeshBoolean));
     m_gizmos.emplace_back(new GLGizmoFdmSupports(m_parent, m_is_dark ? "toolbar_support_dark.svg" : "toolbar_support.svg", EType::FdmSupports));
     m_gizmos.emplace_back(new GLGizmoSeam(m_parent, m_is_dark ? "toolbar_seam_dark.svg" : "toolbar_seam.svg", EType::Seam));
     m_gizmos.emplace_back(new GLGizmoFuzzySkin(m_parent, m_is_dark ? "toolbar_fuzzy_skin_paint_dark.svg" : "toolbar_fuzzy_skin_paint.svg", EType::FuzzySkin));
@@ -369,6 +369,20 @@ void GLGizmosManager::refresh_on_off_state()
     // FS: Why update data after Undefined gizmo activation?
     if (!m_gizmos[m_current]->is_activable() && activate_gizmo(Undefined))
         update_data(); 
+}
+
+bool GLGizmosManager::allows_context_menu() const
+{
+    if (m_current == Undefined)
+        return true;
+    if (m_current != Move && m_current != Rotate && m_current != Scale)
+        return false;
+    const Selection& selection = m_parent.get_selection();
+    if (!selection.is_single_volume_or_modifier())
+        return false;
+    const GLVolume* gl_volume = selection.get_first_volume();
+    const ModelVolume* volume = gl_volume ? get_model_volume(*gl_volume, selection.get_model()->objects) : nullptr;
+    return volume != nullptr && volume->is_negative_volume();
 }
 
 void GLGizmosManager::reset_all_states()
@@ -774,7 +788,7 @@ bool GLGizmosManager::on_mouse(const wxMouseEvent &mouse_event)
         m_gizmos[m_current]->on_mouse(mouse_event))
         return true;
 
-    if (mouse_event.RightUp() && m_current != EType::Undefined && !m_parent.is_mouse_dragging()) {
+    if (mouse_event.RightUp() && !allows_context_menu() && !m_parent.is_mouse_dragging()) {
         // Prevent default right context menu in gizmos
         return true;
     }
