@@ -1255,9 +1255,17 @@ void GLGizmoPainterBase::SplitPaintingStroke()
 
 void GLGizmoPainterBase::ResetPaintingStroke()
 {
-    // Painting changes are applied as each event arrives in this implementation;
-    // finish the current interaction before the selector or scene is replaced.
-    FinishPaintingInteraction();
+    if (m_button_down == Button::None)
+        return;
+
+    // The model data is about to replace the selectors. Finishing the stroke here would write
+    // the outdated selectors back, for example over the painting that undo has just restored.
+    m_button_down = Button::None;
+    m_last_mouse_click = Vec2d::Zero();
+    m_applied_seed_fill_revisions.clear();
+    if (this->is_collab_paint_gizmo())
+        if (Collab::CollabSession *collab = Collab::CollabSessionManager::get(); collab != nullptr)
+            collab->end_stroke();
 }
 
 void GLGizmoPainterBase::DetachTriangleSelectorGlResources()

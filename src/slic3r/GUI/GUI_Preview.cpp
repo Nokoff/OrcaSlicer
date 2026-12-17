@@ -341,7 +341,19 @@ void Preview::reload_print(bool keep_volumes, bool only_gcode)
     // So we are applying a workaround here: a delayed release of OpenGL vertex buffers.
     if (!IsShown())
     {
-        m_volumes_cleanup_required = !keep_volumes;
+        m_volumes_cleanup_required |= !keep_volumes;
+        return;
+    }
+#else
+    // Orca: Plater::priv::set_current_panel() loads the print when the preview gets shown. Until then just drop the
+    // outdated shells, as building them anew copies every mesh on each undo step.
+    if (!only_gcode && !IsShown()) {
+        if (!keep_volumes) {
+            m_canvas->reset_volumes();
+            m_canvas->reset_shells();
+            m_loaded_print = nullptr;
+        }
+        m_only_gcode = only_gcode;
         return;
     }
 #endif /* __linux__ */

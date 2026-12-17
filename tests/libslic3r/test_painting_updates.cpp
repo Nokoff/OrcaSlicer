@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <random>
 #include <set>
 #include <vector>
 
@@ -66,6 +67,18 @@ public:
         return cached.first == fresh.first && cached.second == fresh.second;
     }
 
+    // The original one bit at a time encoder, which defines the storage format.
+    TriangleSplittingData serialize_reference() const
+    {
+        TriangleSplittingData data;
+        for (int i = 0; i < m_orig_size_indices; ++i)
+            if (m_triangles[i].is_split() || m_triangles[i].get_state() != EnforcerBlockerType::NONE) {
+                data.triangles_to_split.emplace_back(i, int(data.bitstream.size()));
+                append_reference(i, data);
+            }
+        return data;
+    }
+
     size_t leaf_count() const
     {
         size_t count = 0;
@@ -79,6 +92,33 @@ protected:
     void on_triangle_painted(int facet_idx) override { touched_facets.insert(facet_idx); }
 
 private:
+    void append_reference(int facet_idx, TriangleSplittingData& data) const
+    {
+        const auto      push        = [&data](int value, int num_bits) {
+            for (int bit = 0; bit < num_bits; ++bit)
+                data.bitstream.push_back((value >> bit) & 1);
+        };
+        const Triangle& triangle    = m_triangles[facet_idx];
+        const int       split_sides = triangle.number_of_split_sides();
+        push(split_sides, 2);
+        if (split_sides != 0) {
+            push(triangle.special_side(), 2);
+            for (int child = split_sides; child >= 0; --child)
+                append_reference(triangle.children[child], data);
+            return;
+        }
+        int state = int(triangle.get_state());
+        data.used_states[state] = true;
+        if (state < 3) {
+            push(state, 2);
+            return;
+        }
+        push(3, 2);
+        for (state -= 3; state >= 15; state -= 15)
+            push(15, 4);
+        push(state, 4);
+    }
+
     void append_render_data(int facet_idx, std::vector<float>& data) const
     {
         const Triangle& triangle = m_triangles[facet_idx];
@@ -521,6 +561,143 @@ TEST_CASE("Painting data survives the undo stack encoding", "[TriangleSelector][
     CHECK(stream.str().size() < data.bitstream.size() / 4 + 8 * data.triangles_to_split.size() + 256);
 }
 
+TEST_CASE("Parallel painting encoder matches the storage format", "[TriangleSelector][PaintingUpdates]")
+{
+    constexpr int          side = 100; // 20,000 original triangles, encoded as several ranges.
+    const TriangleMesh     mesh(painting_grid(side));
+    PaintingUpdateSelector selector(mesh);
+    CHECK(selector.serialize() == selector.serialize_reference());
+
+    std::mt19937     random(7);
+    const std::array states{0, 1, 2, 3, 4, 17, 18, 32, 33, 47, 48, 254, 255};
+    for (int i = 0; i < 400; ++i)
+        paint_grid_cell(selector, side, 1 + random() % (side - 2), 1 + random() % (side - 2), EnforcerBlockerType(states[random() % states.size()]));
+    for (int i = 0; i < 3000; ++i) {
+        const int facet = random() % mesh.its.indices.size();
+        selector.set_facet(facet, EnforcerBlockerType(states[random() % states.size()]));
+    }
+    // The very first and last triangles are the edges of the ranges.
+    selector.set_facet(0, EnforcerBlockerType(255));
+    selector.set_facet(int(mesh.its.indices.size()) - 1, EnforcerBlockerType(33));
+
+    const TriangleSelector::TriangleSplittingData reference = selector.serialize_reference();
+    for (const size_t threads : {size_t(1), size_t(3), size_t(tbb::global_control::active_value(tbb::global_control::max_allowed_parallelism))}) {
+        tbb::global_control limit(tbb::global_control::max_allowed_parallelism, threads);
+        CHECK(selector.serialize() == reference);
+        CHECK(selector.cached_neighbors_match_fresh());
+    }
+}
+
+TEST_CASE("Restoring painting in place matches loading it from scratch", "[TriangleSelector][PaintingUpdates]")
+{
+    constexpr int      side = 40;
+    const TriangleMesh mesh(painting_grid(side));
+    const int          num_facets = int(mesh.its.indices.size());
+    const auto         render_all = [num_facets](const PaintingUpdateSelector& selector) {
+        std::vector<std::vector<float>> data;
+        for (int facet = 0; facet < num_facets; ++facet)
+            data.emplace_back(selector.render_data(facet));
+        return data;
+    };
+
+    for (unsigned int seed = 1; seed <= 6; ++seed) {
+        CAPTURE(seed);
+        std::mt19937           random(seed);
+        PaintingUpdateSelector selector(mesh);
+        // The first snapshot is the unpainted mesh.
+        std::vector<TriangleSelector::TriangleSplittingData> snapshots{selector.serialize()};
+        int num_in_place = 0;
+        for (int step = 0; step < 120; ++step) {
+            CAPTURE(step);
+            const int  x     = 1 + random() % (side - 2);
+            const int  y     = 1 + random() % (side - 2);
+            const auto state = EnforcerBlockerType(random() % 20);
+            const Vec3f hit(float(x) + 0.25f, float(y) + 0.25f, 0.f);
+            switch (random() % 6) {
+            case 0:
+            case 1:
+            case 2: paint_grid_cell(selector, side, x, y, state); break;
+            case 3: // Adjacent split triangles share midpoints.
+                paint_grid_cell(selector, side, x, y, state);
+                paint_grid_cell(selector, side, x + 1 < side ? x + 1 : x - 1, y, EnforcerBlockerType(1 + random() % 5));
+                break;
+            case 4:
+                selector.bucket_fill_select_triangles(hit, 2 * (y * side + x), TriangleSelector::ClippingPlane(), 30.f, false);
+                selector.seed_fill_apply_on_triangles(state);
+                break;
+            case 5: selector.garbage_collect(); break;
+            }
+            snapshots.emplace_back(selector.serialize());
+            REQUIRE(snapshots.back() == selector.serialize_reference());
+
+            if (random() % 3 != 0)
+                continue;
+            // Undo a few steps or jump anywhere, sometimes with a fill still highlighted under the mouse.
+            const size_t target = random() % 3 == 0 ? random() % snapshots.size() :
+                                                      snapshots.size() - 1 - std::min<size_t>(snapshots.size() - 1, random() % 4);
+            if (random() % 2 == 0)
+                selector.bucket_fill_select_triangles(hit, 2 * (y * side + x), TriangleSelector::ClippingPlane(), 30.f, true);
+            const auto before = render_all(selector);
+            selector.touched_facets.clear();
+            const bool in_place = selector.restore(snapshots[target]);
+            num_in_place += in_place;
+
+            PaintingUpdateSelector fresh(mesh);
+            fresh.deserialize(snapshots[target], false);
+            REQUIRE(selector.serialize() == snapshots[target]);
+            REQUIRE(selector.leaf_count() == fresh.leaf_count());
+            const auto after = render_all(selector);
+            REQUIRE(after == render_all(fresh));
+            REQUIRE(selector.cached_neighbors_match_fresh());
+            if (in_place)
+                for (int facet = 0; facet < num_facets; ++facet)
+                    REQUIRE((before[facet] == after[facet] || selector.touched_facets.count(facet) == 1));
+        }
+        CHECK(num_in_place > 5);
+
+        // Back to the unpainted mesh, and once more with nothing left to do.
+        selector.restore(snapshots.front());
+        CHECK(selector.serialize() == snapshots.front());
+        CHECK(selector.leaf_count() == size_t(num_facets));
+        selector.touched_facets.clear();
+        CHECK(selector.restore(snapshots.front()));
+        CHECK(selector.touched_facets.empty());
+    }
+}
+
+TEST_CASE("Undoing one stroke updates only the triangles it changed", "[TriangleSelector][PaintingUpdates]")
+{
+    constexpr int          side = 60;
+    const TriangleMesh     mesh(painting_grid(side));
+    PaintingUpdateSelector selector(mesh);
+    paint_grid_cell(selector, side, 10, 10, EnforcerBlockerType::Extruder2);
+    const auto before = selector.serialize();
+    selector.touched_facets.clear();
+    paint_grid_cell(selector, side, 40, 40, EnforcerBlockerType::Extruder3);
+    const std::set<int> stroke = selector.touched_facets;
+    REQUIRE_FALSE(stroke.empty());
+
+    selector.touched_facets.clear();
+    REQUIRE(selector.restore(before));
+    CHECK(selector.serialize() == before);
+    CHECK_FALSE(selector.touched_facets.empty());
+    CHECK(std::includes(stroke.begin(), stroke.end(), selector.touched_facets.begin(), selector.touched_facets.end()));
+
+#ifdef NDEBUG
+    // States above the limit are dropped, as deserialize() does. It asserts on them in debug builds.
+    selector.set_facet(5, EnforcerBlockerType(40));
+    const auto with_high_state = selector.serialize();
+    PaintingUpdateSelector fresh(mesh);
+    fresh.deserialize(with_high_state, false, EnforcerBlockerType(16));
+    CHECK(selector.restore(with_high_state, EnforcerBlockerType(16)));
+    CHECK(selector.serialize() == fresh.serialize());
+    // The dropped state is not seen as a difference again.
+    selector.touched_facets.clear();
+    CHECK(selector.restore(with_high_state, EnforcerBlockerType(16)));
+    CHECK(selector.touched_facets.empty());
+#endif
+}
+
 TEST_CASE("Imported project circle brush CPU benchmark", "[.][TriangleSelector][PaintingFileBenchmark]")
 {
     const char* path = std::getenv("SLIC3R_PAINT_BENCHMARK_FILE");
@@ -739,4 +916,91 @@ TEST_CASE("Dense mesh painting tool benchmark", "[.][TriangleSelector][PaintingB
               << "  Serialize after the large brush stroke: " << serialize_ms << " ms" << std::endl
               << "  Undo stack encoding of it: " << undo_ms << " ms, " << undo_bytes << " bytes" << std::endl;
     CHECK(height_selector.num_facets(EnforcerBlockerType::Extruder4) == int(mesh.its.indices.size()));
+}
+
+TEST_CASE("Dense mesh stroke end and undo benchmark", "[.][TriangleSelector][PaintingBenchmark]")
+{
+    constexpr int side = 700;
+    Model         model;
+    ModelVolume*  volume = model.add_object()->add_volume(TriangleMesh(painting_grid(side))); // 980,000 original triangles.
+    const TriangleMesh& mesh = volume->mesh();
+    const Vec3f         camera(0.f, 0.f, 100.f);
+    using Clock = std::chrono::steady_clock;
+    // Adding a mesh to a model centers it.
+    const Vec3f         origin = mesh.bounding_box().min.cast<float>();
+    // Median of several runs, as a single run is easily disturbed.
+    const auto median_ms = [](int runs, const auto& operation) {
+        std::vector<double> times;
+        for (int run = 0; run < runs; ++run) {
+            const auto start = Clock::now();
+            operation(run);
+            times.push_back(std::chrono::duration<double, std::milli>(Clock::now() - start).count());
+        }
+        std::sort(times.begin(), times.end());
+        return times[times.size() / 2];
+    };
+    const auto paint_line = [&](TriangleSelector& selector, float y, EnforcerBlockerType state) {
+        for (float x = 20.f; x < 680.f; x += 2.f) {
+            auto cursor = TriangleSelector::DoublePointCursor::cursor_factory(origin + Vec3f(x, y, 0.f), origin + Vec3f(x + 2.f, y, 0.f), camera, 1.3f,
+                                                                             TriangleSelector::SPHERE, Transform3d::Identity(),
+                                                                             TriangleSelector::ClippingPlane());
+            selector.select_patch(2 * (int(y) * side + int(x)), std::move(cursor), state, Transform3d::Identity(), true);
+        }
+    };
+
+    // A model that has been painted for a while: every original triangle colored, with 60 subdivided lines on top.
+    PaintingUpdateSelector selector(mesh);
+    for (int facet = 0; facet < int(mesh.its.indices.size()); ++facet)
+        selector.set_facet(facet, EnforcerBlockerType(1 + facet / 50000 % 5));
+    for (int line = 0; line < 60; ++line)
+        paint_line(selector, 20.4f + 11.f * line, EnforcerBlockerType(2 + line % 4));
+    // Guard against measuring a mesh that the brush missed.
+    REQUIRE(selector.leaf_count() > mesh.its.indices.size() + 100000);
+    volume->mmu_segmentation_facets.set(selector);
+    const TriangleSelector::TriangleSplittingData before = volume->mmu_segmentation_facets.get_data();
+
+    TriangleSelector::TriangleSplittingData serialized;
+    const double serialize_ms = median_ms(9, [&](int) { serialized = selector.serialize(); });
+    const double set_ms       = median_ms(9, [&](int run) {
+        selector.set_facet(0, EnforcerBlockerType(1 + run % 2));
+        volume->mmu_segmentation_facets.set(selector);
+    });
+    std::string encoded;
+    const double encode_ms = median_ms(9, [&](int) {
+        std::ostringstream stream;
+        cereal::BinaryOutputArchive archive(stream);
+        archive(before);
+        encoded = stream.str();
+    });
+    TriangleSelector::TriangleSplittingData decoded;
+    const double decode_ms = median_ms(9, [&](int) {
+        std::istringstream stream(encoded);
+        cereal::BinaryInputArchive archive(stream);
+        archive(decoded);
+    });
+    CHECK(decoded == before);
+    std::unique_ptr<PaintingUpdateSelector> rebuilt;
+    const double construct_ms   = median_ms(5, [&](int) { rebuilt = std::make_unique<PaintingUpdateSelector>(mesh); });
+    const double deserialize_ms = median_ms(5, [&](int) { rebuilt->deserialize(before, true); });
+    CHECK(rebuilt->serialize() == before);
+
+    // Undo and redo of one more stroke, replacing only what it changed.
+    selector.restore(before);
+    paint_line(selector, 345.4f, EnforcerBlockerType(7)); // A color that is not used yet.
+    const TriangleSelector::TriangleSplittingData after = selector.serialize();
+    REQUIRE(after != before);
+    bool         in_place   = true;
+    const double restore_ms = median_ms(9, [&](int run) { in_place &= selector.restore(run % 2 == 0 ? before : after); });
+    CHECK(in_place);
+    CHECK(selector.serialize() == before);
+
+    std::cout << "980000-triangle stroke end and undo benchmark, " << selector.leaf_count() << " leaves, " << encoded.size()
+              << " undo bytes (medians, excludes OpenGL and the scene):\n"
+              << "  Stroke end, serialize painting: " << serialize_ms << " ms\n"
+              << "  Stroke end, store in the model: " << set_ms << " ms\n"
+              << "  Undo stack encode: " << encode_ms << " ms\n"
+              << "  Undo stack decode: " << decode_ms << " ms\n"
+              << "  Undo, construct selector: " << construct_ms << " ms\n"
+              << "  Undo, deserialize painting: " << deserialize_ms << " ms\n"
+              << "  Undo, restore one stroke in place: " << restore_ms << " ms" << std::endl;
 }

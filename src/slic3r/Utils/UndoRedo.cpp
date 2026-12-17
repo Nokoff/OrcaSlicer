@@ -394,7 +394,7 @@ public:
 	size_t  	size() const { return m_data->size; }
 	size_t		refcnt() const { return m_data->refcnt; }
 	bool		matches(const std::string& data) { return m_data->matches(data); }
-	bool		matches_timestamp(uint64_t timestamp) { return m_data->matches_timestamp(timestamp); }
+	bool		matches_timestamp(uint64_t timestamp) const { return m_data->matches_timestamp(timestamp); }
 	size_t 		memsize() const {
 		return m_data->refcnt == 1 ?
 			// Count just the size of the snapshot data.
@@ -477,6 +477,15 @@ public:
 	}
 
 	std::string load(size_t timestamp) const {
+		const MutableHistoryInterval &interval = this->find(timestamp);
+		return std::string(interval.data(), interval.data() + interval.size());
+	}
+
+	// Does the data valid at the snapshot time start with this timestamp of the object? See try_save_timestamp().
+	bool matches_timestamp(size_t snapshot_time, uint64_t timestamp) const { return this->find(snapshot_time).matches_timestamp(timestamp); }
+
+private:
+	const MutableHistoryInterval& find(size_t timestamp) const {
 		assert(! m_history.empty());
 		auto it = std::lower_bound(m_history.begin(), m_history.end(), MutableHistoryInterval(timestamp, timestamp));
 		if (it == m_history.end() || it->begin() > timestamp) {
@@ -485,9 +494,10 @@ public:
 				--it;
 		}
 		//assert(timestamp >= it->begin() && timestamp < it->end());
-		return std::string(it->data(), it->data() + it->size());
+		return *it;
 	}
 
+public:
 	// Currently all mutable snapshots are mandatory.
 	size_t release_optional() override { return 0; }
 	// Currently there is no way to release optional data from the mutable objects.
@@ -906,6 +916,11 @@ template<typename T> void StackImpl::load_mutable_object(const Slic3r::ObjectID 
 	auto it_object_history = m_objects.find(id);
 	assert(it_object_history != m_objects.end());
 	auto *object_history = static_cast<const MutableObjectHistory<T>*>(it_object_history->second.get());
+	if constexpr (std::is_same_v<T, Slic3r::FacetsAnnotation>)
+		// Painting data may take megabytes, and its timestamp identifies its content. The timestamp 1 is shared by
+		// all the objects that were never touched.
+		if (target.id() == id && target.timestamp() > 1 && object_history->matches_timestamp(m_active_snapshot_time, target.timestamp()))
+			return;
 	// Then get the data associated with the object history and m_active_snapshot_time.
 	std::istringstream iss(object_history->load(m_active_snapshot_time));
 	Slic3r::UndoRedo::InputArchive archive(*this, iss);
