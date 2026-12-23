@@ -82,8 +82,8 @@ std::string get_host_from_url(const std::string& url_in)
                 } else {
                     out = host;                    
                     wcp_loger.add_log("extracted host (no port found): " + out, false, "", "Moonraker_Mqtt", "info");
-                    curl_free(host);
                 }
+                curl_free(host);
             } else {
                 BOOST_LOG_TRIVIAL(error) << "[Moonraker_Mqtt] failed to get host from URL: " << url;
                 wcp_loger.add_log("failed to get host from URL: " + url, false, "", "Moonraker_Mqtt", "error");
@@ -317,14 +317,16 @@ bool Moonraker::send_gcodes(const std::vector<std::string>& codes, std::string& 
     wcp_loger.add_log("Starting to send G-code, count: " + std::to_string(codes.size()), false, "", "Moonraker_Mqtt", "info");
     
     bool res = true;
-    std::string param = "?script=";
-    for (const auto code : codes) {
-        param += "\n";
+    std::string param;
+    for (const auto& code : codes) {
+        if (!param.empty())
+            param += "\n";
         param += code;        
         wcp_loger.add_log("adding G-code: " + code, false, "", "Moonraker_Mqtt", "info");
     }
     auto url = make_url("printer/gcode/script");
     auto http = Http::post(std::move(url));
+    set_auth(http);
 
     http.form_add("script", param)
         .on_error([&](std::string body, std::string error, unsigned status) {
@@ -748,9 +750,13 @@ std::string Moonraker::make_url_8080(const std::string& path) const
 {
     auto& wcp_loger = GUI::WCP_Logger::getInstance();    
     wcp_loger.add_log("Building port 8080 URL, path: " + path, false, "", "Moonraker_Mqtt", "info");
-    size_t pos = m_host.find(":");
-    std::string target_host = m_host;
-    if (pos != std::string::npos && pos != std::string("http:").length() - 1 && std::string("https:").length() - 1) {
+    std::string  target_host = m_host;
+    // Look for the port only after the scheme, and after the closing bracket of an IPv6 address.
+    const size_t scheme     = m_host.find("://");
+    const size_t host_start = scheme == std::string::npos ? 0 : scheme + 3;
+    const size_t ipv6_end   = m_host.find(']', host_start);
+    const size_t pos        = m_host.find(':', ipv6_end == std::string::npos ? host_start : ipv6_end);
+    if (pos != std::string::npos) {
         target_host = target_host.substr(0, pos);        
         wcp_loger.add_log("Removed port number, target host: " + target_host, false, "", "Moonraker_Mqtt", "info");
     }
@@ -1071,15 +1077,17 @@ bool Moonraker_Mqtt::ask_for_tls_info(const nlohmann::json& cn_params)
 
     int64_t seq_id = m_seq_generator.generate_seq_id();
    
-    std::promise<bool> auth_promise;
-    std::future<bool> auth_future = auth_promise.get_future();
+    // Shared with the callbacks: they stay registered after an early return below and would
+    // otherwise write to a destroyed promise when the request times out.
+    auto              auth_promise = std::make_shared<std::promise<bool>>();
+    std::future<bool> auth_future  = auth_promise->get_future();
 
-    auto callback = [this, &auth_promise](const nlohmann::json& res) {
-        {
+    auto callback = [this, auth_promise](const nlohmann::json& res) {
+        try {
             json result = res;
             std::string state = result["state"].get<std::string>();
             if (state != "success") {
-                auth_promise.set_value(false);
+                auth_promise->set_value(false);
                 return;
             }
 
@@ -1097,12 +1105,15 @@ bool Moonraker_Mqtt::ask_for_tls_info(const nlohmann::json& cn_params)
             m_key = result["key"].get<std::string>();
             m_port = result["port"].get<int>();
 
-            auth_promise.set_value(true);
+            auth_promise->set_value(true);
+        } catch (const nlohmann::json::exception& e) {
+            BOOST_LOG_TRIVIAL(error) << "[Moonraker_Mqtt] unexpected authorization response: " << e.what();
+            auth_promise->set_value(false);
         }
     };
 
-    auto timeout_callback = [this, &auth_promise]() {        
-        auth_promise.set_value(false);
+    auto timeout_callback = [auth_promise]() {        
+        auth_promise->set_value(false);
     };
 
     if (!add_response_target(seq_id, callback, timeout_callback, false, std::chrono::seconds(60))) {
@@ -2601,6 +2612,8 @@ bool Moonraker_Mqtt::send_to_request(
 
         
     }
+    // The caller reports the failure, so the timeout must not report it again.
+    delete_response_target(seq_id);
     BOOST_LOG_TRIVIAL(error) << "[Moonraker_Mqtt] MQTTS client unavailable";
     wcp_loger.add_log("MQTTS client unavailable", false, "", "Moonraker_Mqtt", "error");
     return false;
@@ -2729,7 +2742,8 @@ void Moonraker_Mqtt::on_auth_arrived(const std::string& payload) {
         time_sync_manager->updateFromResponse(body);
     }
 
-    if (!body.count("id")) {
+    // JSON-RPC errors may carry a null id, which get<int64_t>() below would throw on.
+    if (!body.count("id") || !body["id"].is_number_integer()) {
         return;
     }
 
@@ -2760,7 +2774,8 @@ void Moonraker_Mqtt::on_response_arrived(const std::string& payload)
         time_sync_manager->updateFromResponse(body);
     }
 
-    if (!body.count("id")) {
+    // JSON-RPC errors may carry a null id, which get<int64_t>() below would throw on.
+    if (!body.count("id") || !body["id"].is_number_integer()) {
         return;
     }
 

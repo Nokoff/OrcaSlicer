@@ -838,6 +838,8 @@ void SSWCP_Instance::sw_GetActiveFile()
 
         m_work_thread          = std::thread([file_path, file_name, weak_self]() {
             auto        self       = weak_self.lock();
+            if (!self)
+                return;
             std::string zipname    = generate_zip_path(file_path, file_name);
             json        res        = get_or_create_zip_json(file_path, file_name, zipname);
             size_t      name_index = file_name.find_last_of(".");
@@ -2290,7 +2292,7 @@ void SSWCP_MachineOption_Instance::sw_GetPrintLegal()
                 local_name = edit_preset.name;
             } else {
                 const auto& base_preset = wxGetApp().preset_bundle->printers.get_preset_base(edit_preset);
-                local_name              = base_preset->name;
+                local_name              = base_preset ? base_preset->name : edit_preset.name;
             }
             local_name.erase(std::remove(local_name.begin(), local_name.end(), '('), local_name.end());
             local_name.erase(std::remove(local_name.begin(), local_name.end(), ')'), local_name.end());
@@ -2321,17 +2323,19 @@ void SSWCP_MachineOption_Instance::sw_UploadFiletoMachine() {
 
         wxString wildcard = "All files (*.*)|*.*";
 
-        wxGetApp().CallAfter([wildcard, this, upload_url]() {
+        // Keep this request alive: closing or reloading the page deletes it while the dialog or the transfer is running.
+        auto self = shared_from_this();
+        wxGetApp().CallAfter([wildcard, self, upload_url]() {
             
             wxFileDialog picFileDialog(nullptr,
                                         L("select file"),                    // title
                                         "",                                  // default path
                                         "",                                  // default filename
                                         wildcard,                            // filter 
-                                        wxFD_OPEN | wxFD_OVERWRITE_PROMPT);  // style
+                                        wxFD_OPEN);  // style
 
             if (picFileDialog.ShowModal() == wxID_CANCEL) {                
-                handle_general_fail();
+                self->handle_general_fail();
                 return;
             }
             
@@ -2346,7 +2350,7 @@ void SSWCP_MachineOption_Instance::sw_UploadFiletoMachine() {
                 .form_add("print", "false")
                 .form_add_file("file", std::string(filepath.ToUTF8()), std::string(filename.ToUTF8()))
                 .on_error([=](std::string body, std::string error, unsigned status) {
-                    handle_general_fail();
+                    self->handle_general_fail();
                     wxGetApp().CallAfter([filename]() {
                         MessageDialog msg_window(nullptr, " " + filename + _L(" upload failed") + "\n", _L("UpLoad Failed"),
                                                  wxICON_QUESTION | wxOK);
@@ -2358,17 +2362,17 @@ void SSWCP_MachineOption_Instance::sw_UploadFiletoMachine() {
                         wxGetApp().CallAfter([=]() {
                             json response;
                             response["filename"] = std::string(filename.ToUTF8());
-                            m_res_data           = response;
-                            send_to_js();
+                            self->m_res_data           = response;
+                            self->send_to_js();
 
 
                             MessageDialog msg_window(nullptr, " " + filename + _L(" has already been uploaded") + "\n",
                                                      _L("UpLoad Successfully"), wxICON_QUESTION | wxOK);
                             msg_window.ShowModal();
-                            finish_job();
+                            self->finish_job();
                         });
                     } catch (std::exception& e) {
-                        handle_general_fail();
+                        self->handle_general_fail();
                     }
                 })
                 .on_progress([&](Http::Progress progress, bool& cancel) {
@@ -2418,7 +2422,9 @@ void SSWCP_MachineOption_Instance::sw_DownloadMachineFile() {
             wildcard = "All files (*.*)|*.*";
         }
 
-        wxGetApp().CallAfter([filename, extension, wildcard, this, download_url]() {
+        // Keep this request alive: closing or reloading the page deletes it while the dialog or the transfer is running.
+        auto self = shared_from_this();
+        wxGetApp().CallAfter([filename, extension, wildcard, self, download_url]() {
             
             wxFileDialog saveFileDialog(nullptr,
                                         L("Save file"),                     // title
@@ -2429,7 +2435,7 @@ void SSWCP_MachineOption_Instance::sw_DownloadMachineFile() {
 
             if (saveFileDialog.ShowModal() == wxID_CANCEL) {
                 // use cancel download
-                handle_general_fail();
+                self->handle_general_fail();
                 return;
             }
             
@@ -2437,34 +2443,44 @@ void SSWCP_MachineOption_Instance::sw_DownloadMachineFile() {
             auto final_url = Http::encode_url_path(download_url.ToStdString(wxConvUTF8));            
 
 
+            const auto report_failure = [self, filename]() {
+                self->handle_general_fail();
+                wxGetApp().CallAfter([filename]() {
+                    MessageDialog msg_window(nullptr, " " + filename + _L(" download failed") + "\n", _L("DownLoad Failed"),
+                                             wxICON_QUESTION | wxOK);
+                    msg_window.ShowModal();
+                });
+            };
+
             Http http_object = Http::get(final_url);
             http_object
-                .on_error([=](std::string body, std::string error, unsigned status) {
-                    handle_general_fail();
-                    wxGetApp().CallAfter([filename]() {
-                        MessageDialog msg_window(nullptr, " " + filename + _L(" download failed") + "\n", _L("DownLoad Failed"),
-                                                 wxICON_QUESTION | wxOK);
-                        msg_window.ShowModal();
-                    });
-                })
+                .on_error([=](std::string body, std::string error, unsigned status) { report_failure(); })
                 .on_complete([=](std::string body, unsigned) {
                     try {
                         boost::nowide::ofstream file(path.ToStdString(wxConvUTF8), std::ios::binary);
                         if (!file.is_open()) {
                             BOOST_LOG_TRIVIAL(error) << "Failed to open file for writing: " << path;
+                            report_failure();
                             return;
                         }
 
                         file.write(body.c_str(), body.size());
                         file.close();
+                        if (!file) {
+                            BOOST_LOG_TRIVIAL(error) << "Failed to write file: " << path;
+                            report_failure();
+                            return;
+                        }
 
                         wxGetApp().CallAfter([=]() {
+                            self->send_to_js();
+                            self->finish_job();
                             MessageDialog msg_window(nullptr, " " + filename + _L(" has already been downloaded") + "\n",
                                                      _L("DownLoad Successfully"), wxICON_QUESTION | wxOK);
                             msg_window.ShowModal();
                         });
                     } catch (std::exception& e) {
-                        handle_general_fail();
+                        self->handle_general_fail();
                     }
                 })
                 .on_progress([&](Http::Progress progress, bool& cancel) {
@@ -2672,7 +2688,7 @@ nlohmann::json SSWCP::build_filament_mapping_json(const std::string& filename, c
             preset_name = current_preset.name;
         } else {
             auto base_preset = wxGetApp().preset_bundle->printers.get_preset_base(current_preset);
-            preset_name = base_preset->name;
+            preset_name = base_preset ? base_preset->name : current_preset.name;
         }
         response["machine_model"] = preset_name;
 
@@ -2916,7 +2932,7 @@ void SSWCP_MachineOption_Instance::sw_GetFileFilamentMapping()
             c_preset = current_preset.name;
         } else {
             auto base_preset = wxGetApp().preset_bundle->printers.get_preset_base(current_preset);
-            c_preset         = base_preset->name;
+            c_preset         = base_preset ? base_preset->name : current_preset.name;
         }
         response["machine_model"] = c_preset;
 

@@ -75,8 +75,8 @@ MqttClient::MqttClient(const std::string& server_address,
     : MqttClient(server_address, client_id, username, password, clean_session)
 {
     BOOST_LOG_TRIVIAL(info) << "[MQTT_INFO] initializing MQTT SSL connection, server_address: " << server_address << ", client_id: " << client_id
-                            << ", ca_content: " << ca_content << ", cert_content: " << cert_content << ", username: " << username
-                            << ", password: " << password;
+                            << ", CA cert present: " << !ca_content.empty() << ", client cert present: " << !cert_content.empty()
+                            << ", username present: " << !username.empty() << ", password present: " << !password.empty();
 
     if (!client_) {
         BOOST_LOG_TRIVIAL(error) << "[MQTT_INFO] skip SSL initialization because MQTT client was not created";
