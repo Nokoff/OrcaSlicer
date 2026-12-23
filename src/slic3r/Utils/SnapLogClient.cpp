@@ -252,8 +252,28 @@ std::string mask_secret_in_value(std::string v)
                                                             std::regex::icase),
                                                  // Email addresses
                                                  std::regex(R"([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})")};
-    for (const auto& re : deny)
-        v = std::regex_replace(v, re, "***");
+    // std::regex recurses once per matched character in libstdc++ and overflows the stack on long input, and other
+    // implementations give up with an exception. Nobody needs more of a value than this in a log line.
+    static constexpr std::size_t kMaxScannedBytes = 4096;
+    if (v.size() > kMaxScannedBytes) {
+        v.resize(kMaxScannedBytes);
+        // Do not leave half a UTF-8 character behind.
+        while (!v.empty() && (static_cast<unsigned char>(v.back()) & 0xC0) == 0x80)
+            v.pop_back();
+        if (!v.empty() && static_cast<unsigned char>(v.back()) >= 0xC0)
+            v.pop_back();
+        // A secret cut short here may no longer match its pattern: drop the last, possibly partial word.
+        const std::size_t last_space = v.find_last_of(" \t\r\n");
+        if (last_space != std::string::npos && v.size() - last_space < 1024)
+            v.resize(last_space + 1);
+        v += u8"…[truncated]";
+    }
+    try {
+        for (const auto& re : deny)
+            v = std::regex_replace(v, re, "***");
+    } catch (const std::regex_error&) {
+        return "***"; // Could not be checked for secrets, so do not log it.
+    }
     return v;
 }
 

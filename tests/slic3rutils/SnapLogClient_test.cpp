@@ -1135,6 +1135,15 @@ TEST_CASE("render_realtime_body: huge ext value truncated, eventName survives", 
     REQUIRE(body.find("truncated") != std::string::npos);
 }
 
+TEST_CASE("render_realtime_body: huge message that needs masking is bounded and masked", "[snaplog]")
+{
+    const std::string message = "password=hunter2 " + std::string(100000, 'x');
+    const auto        body    = render_realtime_body(SnapLogLevel::Error, message, {}, 64 * 1024);
+    REQUIRE(body.find("hunter2") == std::string::npos);
+    REQUIRE(body.find("truncated") != std::string::npos);
+    REQUIRE(body.size() < 12000);
+}
+
 TEST_CASE("render_realtime_body: many ext entries capped at 8KB, eventName kept", "[snaplog]")
 {
     // 10 entries of ~2KB each = ~20KB, well over the 8KB ext cap.
