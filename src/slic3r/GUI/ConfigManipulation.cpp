@@ -207,6 +207,14 @@ void ConfigManipulation::validate_paint_penetration_layers(DynamicPrintConfig* c
     if (!is_invalid)
         return;
 
+    // Presets ship with such values, and slicing copes with them. Selecting one must not warn and modify it,
+    // so only correct what the user has changed.
+    const DynamicPrintConfig& saved = wxGetApp().preset_bundle->prints.get_selected_preset().config;
+    const ConfigOptionInt* saved_pen   = saved.option<ConfigOptionInt>(pen_key);
+    const ConfigOptionInt* saved_shell = saved.option<ConfigOptionInt>(shell_key);
+    if (saved_pen != nullptr && saved_shell != nullptr && saved_pen->value == cur_pen && saved_shell->value == cur_shell)
+        return;
+
     const wxString msg_text = is_top ?
         wxString::Format(_L("Top paint penetration layers cannot exceed top shell layers.\n"
                            "Top paint penetration layers will be reset to %d."), cur_shell) :

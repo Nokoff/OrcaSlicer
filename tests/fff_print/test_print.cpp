@@ -141,3 +141,21 @@ SCENARIO("Print: Brim generation", "[Print]") {
         }
     }
 }
+
+TEST_CASE("Objects thinner than the paint penetration can be sliced", "[Print][Regression]") {
+    Slic3r::DynamicPrintConfig config = Slic3r::Test::default_print_config();
+    config.set_deserialize_strict({
+        { "layer_height",                    0.2 },
+        { "initial_layer_print_height",      0.2 },
+        { "top_color_penetration_layers",    8 },
+        { "bottom_color_penetration_layers", 6 },
+        { "use_relative_e_distances",        false }
+    });
+    Slic3r::Print print;
+    Slic3r::Model model;
+    // Two layers high.
+    Slic3r::Test::init_print({ make_cube(20., 20., 0.4) }, print, model, config);
+    const StringObjectException validation = print.validate();
+    INFO("validate() error: " << validation.string);
+    CHECK(validation.string.empty());
+}
