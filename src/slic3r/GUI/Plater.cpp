@@ -18498,7 +18498,6 @@ int Plater::new_project(bool skip_confirm, bool silent, const wxString& project_
     if (!skip_confirm && (result = close_with_confirm(check)) == wxID_CANCEL)
         return wxID_CANCEL;
 
-    wxGetApp().mainframe->remove_project_draft(get_project_filename(".3mf"));
     m_only_gcode = false;
     m_exported_file = false;
     m_loading_project = false;
@@ -18595,7 +18594,6 @@ void Plater::load_project(wxString const& filename2,
     auto filename = filename2;
     const bool external = originfile == "<external>";
     const bool tab_open = (external || originfile == "-" || originfile == "<loadall>") && filename.Lower().EndsWith(".3mf");
-    wxString draft;
     m_loading_project = true;
     ScopeGuard loading_project_sc([this]() {
         m_loading_project = false;
@@ -18620,9 +18618,7 @@ void Plater::load_project(wxString const& filename2,
 
     const wxString previous = get_project_filename(".3mf");
     const bool open_document = tab_open && (strategy & LoadStrategy::LoadConfig);
-    if (open_document)
-        draft = frame->project_draft(filename);
-    const auto path = into_path(draft.empty() ? filename : draft);
+    const auto path = into_path(filename);
     if (!fs::exists(path)) {
         show_error(this, _L("File not found") + ": " + from_path(path));
         return;
@@ -18636,7 +18632,6 @@ void Plater::load_project(wxString const& filename2,
         model().set_backup_path("");
     else if (close_with_confirm(check) == wxID_CANCEL)
         return;
-    frame->remove_project_draft(previous);
     if (Collab::CollabSessionManager::scene_locked())
         Collab::CollabSessionManager::stop();
     m_only_gcode = false;
@@ -18664,7 +18659,7 @@ void Plater::load_project(wxString const& filename2,
     std::vector<size_t> res = load_files(input_paths, strategy, false, &settings_loaded);
 
     if (open_document && !previous.empty() && res.empty() && !settings_loaded && !using_exported_file()) {
-        // The loader can cancel after reset(). Reopen the suspended document once
+        // The loader can cancel after reset(). Reopen the previous document once
         // this load has released its snapshot guard and loading flag.
         CallAfter([this, previous] {
             if (get_project_filename(".3mf").empty() && model().objects.empty())
@@ -18727,12 +18722,6 @@ void Plater::load_project(wxString const& filename2,
 
     if (!res.empty() || settings_loaded)
         frame->remember_project(get_project_filename(".3mf"));
-    if (!draft.empty() && (!res.empty() || settings_loaded)) {
-        // Recovery and Save must keep targeting the user's project after resuming a draft.
-        save_string_file(fs::path(model().get_backup_path()) / "origin.txt", into_u8(filename));
-        p->dirty_state.update_from_undo_redo_stack(true);
-        update_title_dirty_status();
-    }
 
     BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << __LINE__ << " load project done";
 }
@@ -18742,8 +18731,7 @@ int Plater::save_project(bool saveAs)
 {
     //if (up_to_date(false, false)) // should we always save
     //    return;
-    const wxString previous = get_project_filename(".3mf");
-    auto filename = previous;
+    auto filename = get_project_filename(".3mf");
     if (!saveAs && filename.IsEmpty())
         saveAs = true;
     if (saveAs)
@@ -18752,12 +18740,6 @@ int Plater::save_project(bool saveAs)
         return wxID_NO;
     if (filename == "<cancel>")
         return wxID_CANCEL;
-
-    if (!wxGetApp().mainframe->project_draft(filename).empty() &&
-        (previous.empty() || !wxFileName(previous).SameAs(wxFileName(filename)))) {
-        show_error(this, _L("This project has unsaved changes in another tab. Choose a different filename."));
-        return wxID_CANCEL;
-    }
 
     //BBS export 3mf without gcode
     if (export_3mf(into_path(filename), SaveStrategy::SplitModel | SaveStrategy::ShareMesh | SaveStrategy::FullPathSources) < 0) {
@@ -18768,7 +18750,6 @@ int Plater::save_project(bool saveAs)
 
     Slic3r::remove_backup(model(), false);
 
-    wxGetApp().mainframe->remove_project_draft(previous);
     p->set_project_filename(filename);
     wxGetApp().mainframe->remember_project(filename);
     BOOST_LOG_TRIVIAL(trace) << __FUNCTION__ << __LINE__ << " call set_project_filename: " << filename;
@@ -20687,13 +20668,10 @@ void Plater::open_external_files(const wxArrayString& filenames)
         const wxString current = get_project_filename(".3mf");
         if (!current.empty() && wxFileName(current).SameAs(wxFileName(file)))
             continue;
-        if (is_project_dirty() || !up_to_date(false, false) || !wxGetApp().mainframe->project_draft(current).empty()) {
+        if (is_project_dirty() || !up_to_date(false, false)) {
             wxString question = wxString::Format(_L("Save changes to %s before opening %s?"),
                 current.empty() ? get_project_name() : wxFileName(current).GetFullName(), wxFileName(file).GetFullName());
-            if (current.empty())
-                question += "\n" + _L("Choosing No discards the unsaved project.");
-            else
-                question += "\n" + _L("Choosing No keeps your edits in the current project's tab.");
+            question += "\n" + _L("Choosing No discards your unsaved changes.");
             const int answer = MessageDialog(this, question, _L("Open project"), wxYES_NO | wxCANCEL | wxYES_DEFAULT).ShowModal();
             if (answer != wxID_NO && (answer != wxID_YES || save_project() != wxID_YES)) {
                 p->pending_external_projects.Clear();
@@ -21148,7 +21126,7 @@ int GUI::Plater::close_with_confirm(std::function<bool(bool)> second_check, std:
     // Session end: discard without dialog (see wxEVT_QUERY_END_SESSION handler).
     if (wxGetApp().in_session_end())
         return wxID_NO;
-    if (up_to_date(false, false) && wxGetApp().mainframe->project_draft(get_project_filename(".3mf")).empty()) {
+    if (up_to_date(false, false)) {
         if (second_check && !second_check(false)) return wxID_CANCEL;
         close([this]() { model().set_backup_path(""); });
         return wxID_NO;
@@ -22754,7 +22732,7 @@ void Plater::send_gcode_legacy(int plate_idx, Export3mfProgressFn proFn, bool us
         c_preset = current_preset.name;
     } else {
         auto base_preset = wxGetApp().preset_bundle->printers.get_preset_base(current_preset);
-        c_preset         = base_preset->name;
+        c_preset         = base_preset ? base_preset->name : current_preset.name;
     }
 
     c_preset.erase(std::remove(c_preset.begin(), c_preset.end(), '('), c_preset.end());

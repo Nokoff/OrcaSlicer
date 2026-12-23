@@ -1,7 +1,6 @@
 #include "MainFrame.hpp"
 
 #include <wx/panel.h>
-#include <wx/wfstream.h>
 #include <wx/aui/auibook.h>
 #include <wx/aui/tabart.h>
 #include <wx/dcclient.h>
@@ -648,8 +647,10 @@ DPIFrame(NULL, wxID_ANY, "", wxDefaultPosition, wxDefaultSize, BORDERLESS_FRAME_
 
 
     auto *navigation_header = m_tabpanel->GetBtnsListCtrl();
+    // No dragging: moving a tab would leave the pages in a different order than m_projects, so clicks and closes
+    // would act on the wrong project, and splitting would break the single row of tabs apart.
     m_project_tabs = new wxAuiNotebook(navigation_header, wxID_ANY, wxDefaultPosition, wxDefaultSize,
-                                       wxAUI_NB_DEFAULT_STYLE | wxAUI_NB_CLOSE_ON_ALL_TABS);
+                                       (wxAUI_NB_DEFAULT_STYLE & ~(wxAUI_NB_TAB_SPLIT | wxAUI_NB_TAB_MOVE)) | wxAUI_NB_CLOSE_ON_ALL_TABS);
     m_project_tabs->SetArtProvider(new ProjectTabArt());
     m_project_tabs->SetMinSize(wxSize(-1, FromDIP(38)));
     navigation_header->GetSizer()->Add(m_project_tabs, 0, wxEXPAND);
@@ -673,19 +674,22 @@ DPIFrame(NULL, wxID_ANY, "", wxDefaultPosition, wxDefaultSize, BORDERLESS_FRAME_
         event.Veto();
         close_project_tab(event.GetSelection());
     });
-    m_project_tabs->Bind(wxEVT_LEFT_DOWN, [this](wxMouseEvent &event) {
-        const int index = m_project_tabs->HitTest(event.GetPosition());
-        if (index == wxNOT_FOUND || index != m_project_tabs->GetSelection() ||
-            index == find_project_tab(m_plater->get_project_filename(".3mf"))) {
-            event.Skip();
+    // Clicking the tab that is already selected raises no PAGE_CHANGED, yet it must open its project while an
+    // untitled project is being edited. Mouse events go to the inner tab control, which reports every click as
+    // PAGE_CHANGING; the notebook raises its own PAGE_CHANGING for real selection changes, which is ignored here.
+    m_project_tabs->Bind(wxEVT_AUINOTEBOOK_PAGE_CHANGING, [this](wxAuiNotebookEvent &event) {
+        event.Skip();
+        auto *tabs = dynamic_cast<wxAuiTabCtrl *>(event.GetEventObject());
+        wxWindow *page = tabs && event.GetSelection() >= 0 ? tabs->GetWindowFromIdx(event.GetSelection()) : nullptr;
+        const int index = page ? m_project_tabs->GetPageIndex(page) : wxNOT_FOUND;
+        if (index < 0 || size_t(index) >= m_projects.size() || index != m_project_tabs->GetSelection() ||
+            index == find_project_tab(m_plater->get_project_filename(".3mf")))
             return;
-        }
-        if (can_open_project() && !m_plater->get_view3D_canvas3D()->get_gizmos_manager().is_in_editing_mode(true))
-            m_plater->load_project(wxString(m_projects[index].filename), "<loadall>");
-    });
-    m_project_tabs->Bind(wxEVT_MIDDLE_UP, [this](wxMouseEvent &event) {
-        const int index = m_project_tabs->HitTest(event.GetPosition());
-        close_project_tab(index);
+        const wxString filename = m_projects[index].filename;
+        CallAfter([this, filename] {
+            if (can_open_project() && !m_plater->get_view3D_canvas3D()->get_gizmos_manager().is_in_editing_mode(true))
+                m_plater->load_project(filename, "<loadall>");
+        });
     });
     m_project_tabs->SetToolTip(_L("Click the close button or middle-click a project tab to close it."));
     sizer->Add(m_main_sizer, 1, wxEXPAND);
@@ -765,16 +769,6 @@ DPIFrame(NULL, wxID_ANY, "", wxDefaultPosition, wxDefaultSize, BORDERLESS_FRAME_
             event.Veto();
             return;
         }
-        const int active_project = find_project_tab(m_plater->get_project_filename(".3mf"));
-        for (size_t i = 0; i < m_projects.size(); ++i) {
-            if (event.CanVeto() && int(i) != active_project && !confirm_project_draft(m_projects[i])) {
-                event.Veto();
-                return;
-            }
-        }
-        for (const auto &tab : m_projects)
-            if (event.CanVeto() && !tab.draft.empty())
-                wxRemoveFile(tab.draft);
         if (close_project) // not set when quitting cannot be vetoed
             close_project();
 
@@ -1373,7 +1367,6 @@ bool MainFrame::close_project_tab(int index)
 {
     if (index < 0 || size_t(index) >= m_projects.size() || !can_open_project())
         return false;
-    const wxString closing = m_projects[index].filename;
     if (index == find_project_tab(m_plater->get_project_filename(".3mf"))) {
         if (m_projects.size() < 2 || m_plater->get_view3D_canvas3D()->get_gizmos_manager().is_in_editing_mode(true))
             return false;
@@ -1382,9 +1375,6 @@ bool MainFrame::close_project_tab(int index)
         if (find_project_tab(m_plater->get_project_filename(".3mf")) != find_project_tab(next))
             return false;
     }
-    if (!confirm_project_draft(m_projects[index]))
-        return false;
-    remove_project_draft(closing);
     m_projects.erase(m_projects.begin() + index);
     wxEventBlocker block(m_project_tabs, wxEVT_AUINOTEBOOK_PAGE_CHANGED);
     m_project_tabs->DeletePage(index);
@@ -1398,10 +1388,12 @@ void MainFrame::refresh_project_tabs()
         return;
     const int active = find_project_tab(m_plater->get_project_filename(".3mf"));
     for (size_t i = 0; i < m_projects.size(); ++i) {
+        // Only the project being edited can have unsaved changes.
         wxString label = wxFileName(m_projects[i].filename).GetFullName();
-        if (!m_projects[i].draft.empty())
+        if (int(i) == active && m_plater->is_project_dirty())
             label += " *";
-        m_project_tabs->SetPageText(i, label);
+        if (label != m_project_tabs->GetPageText(i))
+            m_project_tabs->SetPageText(i, label);
     }
     // Only when it differs: wxAuiNotebook moves focus on every selection change,
     // which repaints the 3D canvas synchronously. This runs from take_snapshot()
@@ -1421,47 +1413,13 @@ void MainFrame::remember_project(const wxString &filename)
     if (!m_project_tabs || filename.empty())
         return;
     if (find_project_tab(filename) == wxNOT_FOUND) {
-        m_projects.push_back({filename, {}});
+        m_projects.push_back({filename});
         wxEventBlocker block(m_project_tabs, wxEVT_AUINOTEBOOK_PAGE_CHANGED);
         auto *page = new wxPanel(m_project_tabs);
         wxGetApp().UpdateDarkUI(page);
         m_project_tabs->AddPage(page, wxFileName(filename).GetFullName());
     }
     refresh_project_tabs();
-}
-
-wxString MainFrame::project_draft(const wxString &filename) const
-{
-    const int index = find_project_tab(filename);
-    return index == wxNOT_FOUND ? wxString() : m_projects[index].draft;
-}
-
-void MainFrame::remove_project_draft(const wxString &filename)
-{
-    const int index = find_project_tab(filename);
-    if (index != wxNOT_FOUND && !m_projects[index].draft.empty()) {
-        wxRemoveFile(m_projects[index].draft);
-        m_projects[index].draft.clear();
-    }
-}
-
-bool MainFrame::confirm_project_draft(const ProjectTab &tab)
-{
-    if (tab.draft.empty())
-        return true;
-    const int answer = wxMessageBox(wxString::Format(_L("Save changes to %s?"), tab.filename), _L("Project tabs"),
-                                    wxYES_NO | wxCANCEL | wxICON_QUESTION, this);
-    if (answer != wxYES)
-        return answer == wxNO;
-    wxFileInputStream source(tab.draft);
-    wxTempFileOutputStream destination(tab.filename);
-    if (source.IsOk() && destination.IsOk()) {
-        source.Read(destination);
-        if (source.Eof() && destination.IsOk() && source.GetLength() == destination.GetLength() && destination.Commit())
-            return true;
-    }
-    wxMessageBox(_L("Could not save the project."), tab.filename, wxOK | wxICON_ERROR, this);
-    return false;
 }
 
 void MainFrame::update_title()
