@@ -519,6 +519,16 @@ static std::string appconfig_md5_hash_line(const std::string_view data)
     return "# MD5 checksum " + md5_digest_str + "\n";
 }
 
+// Splits a config file into the JSON and the checksum line that follows it. A truncated or empty file has no checksum.
+static std::pair<std::string, std::string> split_config_checksum(const std::string &file)
+{
+    const size_t json_end = file.find_last_of('}');
+    if (json_end == std::string::npos)
+        return {};
+    // Skip the "\n" between them.
+    return { file.substr(0, json_end + 1), json_end + 2 < file.size() ? file.substr(json_end + 2) : std::string() };
+}
+
 // Assume that the last line with the comment inside the config file contains a checksum and that the user didn't modify the config file.
 static bool verify_config_file_checksum(boost::nowide::ifstream &ifs)
 {
@@ -564,11 +574,7 @@ std::string AppConfig::load()
 #ifdef WIN32
         std::stringstream input_stream;
         input_stream << ifs.rdbuf();
-        std::string total_string = input_stream.str();
-        size_t last_pos = total_string.find_last_of('}');
-        std::string left_string = total_string.substr(0, last_pos+1);
-        //skip the "\n"
-        std::string right_string = total_string.substr(last_pos+2);
+        const auto [left_string, right_string] = split_config_checksum(input_stream.str());
 
         std::string md5_str = appconfig_md5_hash_line({left_string.data()});
         // Verify the checksum of the config file without taking just for debugging purpose.
@@ -582,7 +588,7 @@ std::string AppConfig::load()
         // SM orca
         update_filament_names(j);
     }
-    catch(nlohmann::detail::parse_error &err) {
+    catch(const std::exception &err) {
 #ifdef WIN32
         // The configuration file is corrupted, try replacing it with the backup configuration.
         ifs.close();
@@ -592,10 +598,7 @@ std::string AppConfig::load()
             boost::nowide::ifstream backup_ifs(backup_path);
             std::stringstream back_input_stream;
             back_input_stream << backup_ifs.rdbuf();
-            std::string back_total_string = back_input_stream.str();
-            size_t back_last_pos = back_total_string.find_last_of('}');
-            std::string back_left_string = back_total_string.substr(0, back_last_pos+1);
-            std::string back_right_string = back_total_string.substr(back_last_pos+2);
+            const auto [back_left_string, back_right_string] = split_config_checksum(back_input_stream.str());
 
             std::string back_md5_str = appconfig_md5_hash_line({back_left_string.data()});
             // Verify the checksum of the config file without taking just for debugging purpose.
@@ -1284,7 +1287,15 @@ std::optional<std::vector<std::string>> AppConfig::update_recent_projects(
         const bool has_shared_history = std::filesystem::exists(path);
         if (has_shared_history) {
             std::ifstream input(path, std::ios::binary);
-            projects = json::parse(input).get<std::vector<std::string>>();
+            if (!input)
+                throw std::runtime_error("cannot read " + path.string());
+            try {
+                projects = json::parse(input).get<std::vector<std::string>>();
+            } catch (const json::exception& error) {
+                // Damaged, for example by a power cut. Start over, or the history would stay broken for good.
+                BOOST_LOG_TRIVIAL(error) << "Recent projects are damaged, starting a new list: " << error.what();
+                projects.clear();
+            }
         } else if (const auto legacy = m_storage.find("recent_projects"); legacy != m_storage.end()) {
             // The legacy keys are decimal indexes, including indexes beyond two digits.
             std::map<unsigned long, std::string> ordered;
