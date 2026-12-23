@@ -104,7 +104,7 @@ indexed_triangle_set its_make_brush_tube(const std::vector<Vec3d> &path, double 
     std::vector<Vec3d> tangents(n);
     for (size_t i = 0; i < n; ++i) {
         const Vec3d t = path[std::min(i + 1, n - 1)] - path[i == 0 ? 0 : i - 1];
-        tangents[i]   = t.squaredNorm() > 1e-18 ? t.normalized() : (i > 0 ? tangents[i - 1] : Vec3d::UnitZ());
+        tangents[i]   = t.squaredNorm() > 1e-18 ? Vec3d(t.normalized()) : (i > 0 ? tangents[i - 1] : Vec3d(Vec3d::UnitZ()));
     }
 
     indexed_triangle_set its;
@@ -116,7 +116,7 @@ indexed_triangle_set its_make_brush_tube(const std::vector<Vec3d> &path, double 
     for (size_t i = 0; i < n; ++i) {
         const Vec3d &t = tangents[i];
         u = u - u.dot(t) * t;
-        u = u.squaredNorm() > 1e-12 ? u.normalized() : any_perpendicular(t);
+        u = u.squaredNorm() > 1e-12 ? Vec3d(u.normalized()) : any_perpendicular(t);
         const Vec3d v = t.cross(u).normalized();
         for (int j = 0; j < ring_segments; ++j) {
             const double angle = 2. * PI * double(j) / ring_segments;

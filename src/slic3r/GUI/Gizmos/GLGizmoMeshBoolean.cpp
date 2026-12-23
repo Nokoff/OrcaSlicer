@@ -1248,7 +1248,7 @@ void GLGizmoMeshBoolean::finish_preview(Preview preview, std::vector<std::vector
         // Preview surfaces are built from the centered display mesh. Translate
         // them back to the raw Boolean result's object-space position when drawn.
         const Vec3d center = preview.parts[i].mesh.bounding_box().center();
-        const Vec3d removed_center = preview.parts[i].removed_mesh.empty() ? Vec3d::Zero().eval() :
+        const Vec3d removed_center = preview.parts[i].removed_mesh.empty() ? Vec3d(Vec3d::Zero()) :
             preview.parts[i].removed_mesh.bounding_box().center();
         for (PreviewFacetData& surface : surfaces[i]) {
             ColorRGBA color(0.72f, 0.72f, 0.72f, 0.78f);
