@@ -98,7 +98,11 @@ public:
             m_if_none_match     = if_none_match;
         }
 
+        // Origin header of the request, for the CORS response headers.
+        void set_origin(const std::string& origin) { m_origin = origin; }
+
     protected:
+        std::string m_origin;
         std::string m_if_modified_since;
         std::string m_if_none_match;
     };

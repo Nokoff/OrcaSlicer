@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include "GUI_App.hpp"
 #include "slic3r/Utils/Http.hpp"
+#include "slic3r/Utils/LocalRequest.hpp"
 #include "slic3r/Utils/NetworkAgent.hpp"
 #include  "app_common/SentryWrapper.hpp"
 #include <boost/beast/core/detail/base64.hpp>
@@ -202,15 +203,19 @@ std::string get_cache_control_header(const std::string& file_path)
 }
 
 // Writes the header lines shared by every response: the status line, the CORS
-// headers, and Connection: close. The server never reuses a connection, so the
+// headers, and Connection: close. Only our own pages may read a response from
+// another port, see LocalRequest. The server never reuses a connection, so the
 // explicit Connection: close stops clients from assuming HTTP/1.1 keep-alive and
 // racing against our socket close.
-void write_common_headers(std::stringstream& out, int status_code, const std::string& reason_phrase)
+void write_common_headers(std::stringstream& out, int status_code, const std::string& reason_phrase, const std::string& origin)
 {
     out << "HTTP/1.1 " << status_code << " " << reason_phrase << "\r\n";
-    out << "Access-Control-Allow-Origin: *\r\n";
-    out << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
-    out << "Access-Control-Allow-Headers: Content-Type, Authorization\r\n";
+    if (LocalRequest::is_local_origin(origin)) {
+        out << "Access-Control-Allow-Origin: " << origin << "\r\n";
+        out << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
+        out << "Access-Control-Allow-Headers: Content-Type, Authorization\r\n";
+    }
+    out << "Vary: Origin\r\n";
     out << "Connection: close\r\n";
 }
 
@@ -279,7 +284,10 @@ std::string utf8_to_filesystem_encoding(const std::string& utf8_str)
 
 std::string url_get_param(const std::string& url, const std::string& key)
 {
+    // Whole names only: "expires_in" is also the end of "refresh_expires_in".
     size_t start = url.find(key);
+    while (start != std::string::npos && start > 0 && url[start - 1] != '?' && url[start - 1] != '&')
+        start = url.find(key, start + 1);
     if (start == std::string::npos)
         return "";
     size_t eq = url.find('=', start);
@@ -339,21 +347,6 @@ void session::read_next_line()
 {
     auto self(shared_from_this());
 
-    if (headers.method == "OPTIONS") {
-        // 构造OPTIONS响应（允许跨域）
-        std::stringstream ssOut;
-        write_common_headers(ssOut, 200, "OK");
-        ssOut << "Content-Length: 0\r\n"; // no response body
-        ssOut << "\r\n";                  // blank line between headers and body (required)
-
-        // 异步发送响应
-        async_write(socket, boost::asio::buffer(ssOut.str()), [this, self](const boost::beast::error_code& e, std::size_t s) {
-            std::cout << "OPTIONS预检请求已处理" << std::endl;
-            server.stop(self); // 关闭连接
-        });
-        return; // 提前返回，避免后续逻辑
-    }
-
     async_read_until(socket, buff, std::string("\r\n"), [this, self](const boost::beast::error_code& e, std::size_t s) {
         if (!e) {
             std::string  line, ignore;
@@ -363,19 +356,27 @@ void session::read_next_line()
             headers.on_read_header(line);
 
             if (line.length() == 0) {
-                if (headers.content_length() == 0) {
-                    std::cout << "Request received: " << headers.method << " " << headers.get_url();
-                    if (headers.method == "OPTIONS") {
-                        // Ignore http OPTIONS
-                        server.stop(self);
-                        return;
-                    }
-
-                    const std::string url_str = Http::url_decode(headers.get_url());
-                    const auto        resp    = server.server.m_request_handler(url_str);
-                    resp->set_conditional_headers(headers.get_header("if-modified-since"), headers.get_header("if-none-match"));
+                const std::string origin  = headers.get_header("origin");
+                const bool        allowed = LocalRequest::is_allowed(headers.get_header("host"), origin);
+                if (!allowed)
+                    BOOST_LOG_TRIVIAL(warning) << "Local server refused a request from origin \"" << origin << "\", host \""
+                                               << headers.get_header("host") << "\"";
+                if (!allowed || headers.method == "OPTIONS" || headers.content_length() == 0) {
                     std::stringstream ssOut;
-                    resp->write_response(ssOut);
+                    if (!allowed) {
+                        write_common_headers(ssOut, 403, "Forbidden", origin);
+                        ssOut << "Content-Length: 0\r\n\r\n";
+                    } else if (headers.method == "OPTIONS") {
+                        // CORS preflight
+                        write_common_headers(ssOut, 200, "OK", origin);
+                        ssOut << "Content-Length: 0\r\n\r\n";
+                    } else {
+                        const std::string url_str = Http::url_decode(headers.get_url());
+                        const auto        resp    = server.server.m_request_handler(url_str);
+                        resp->set_conditional_headers(headers.get_header("if-modified-since"), headers.get_header("if-none-match"));
+                        resp->set_origin(origin);
+                        resp->write_response(ssOut);
+                    }
                     std::shared_ptr<std::string> str = std::make_shared<std::string>(ssOut.str());
                     async_write(socket, boost::asio::buffer(str->c_str(), str->length()),
                                 [this, self, str](const boost::beast::error_code& e, std::size_t s) {
@@ -1059,7 +1060,7 @@ void HttpServer::ResponseRedirect::write_response(std::stringstream& ssOut)
     const std::string sHTML          = "<html><body><p>redirect to url </p></body></html>";
     size_t            content_length = sHTML.size(); // 字节长度（与字符数相同，因无多字节字符）
 
-    write_common_headers(ssOut, 302, "Found");
+    write_common_headers(ssOut, 302, "Found", m_origin);
     ssOut << "Location: " << location_str << "\r\n";
     ssOut << "Content-Type: text/html\r\n";
     ssOut << "Content-Length: " << content_length << "\r\n"; // 正确计算长度
@@ -1072,7 +1073,7 @@ void HttpServer::ResponseNotFound::write_response(std::stringstream& ssOut)
     const std::string sHTML          = "<html><body><h1>404 Not Found</h1><p>There's nothing here.</p></body></html>";
     size_t            content_length = sHTML.size(); // 字节长度
 
-    write_common_headers(ssOut, 404, "Not Found");
+    write_common_headers(ssOut, 404, "Not Found", m_origin);
     ssOut << "Content-Type: text/html\r\n";
     ssOut << "Content-Length: " << content_length << "\r\n"; // 正确计算长度
     ssOut << "\r\n";                                         // 头和主体之间的空行（必须）
@@ -1093,6 +1094,7 @@ void HttpServer::ResponseFile::write_response(std::stringstream& ssOut)
     }
     if (!file) {
         ResponseNotFound notFoundResponse;
+        notFoundResponse.set_origin(m_origin);
         notFoundResponse.write_response(ssOut);
         return;
     }
@@ -1110,7 +1112,7 @@ void HttpServer::ResponseFile::write_response(std::stringstream& ssOut)
 
     if (can_revalidate && is_not_modified(m_if_modified_since, m_if_none_match, etag, last_write_time)) {
         // Client's cached copy is still current: no body.
-        write_common_headers(ssOut, 304, "Not Modified");
+        write_common_headers(ssOut, 304, "Not Modified", m_origin);
         ssOut << "Cache-Control: " << get_cache_control_header(file_path) << "\r\n";
         ssOut << "ETag: " << etag << "\r\n";
         ssOut << "Last-Modified: " << last_modified << "\r\n";
@@ -1150,7 +1152,7 @@ void HttpServer::ResponseFile::write_response(std::stringstream& ssOut)
         content_type = "font/woff2";
 
     // 构造响应头（严格使用\r\n，头结束后空行）
-    write_common_headers(ssOut, 200, "OK");
+    write_common_headers(ssOut, 200, "OK", m_origin);
     ssOut << "Content-Type: " << content_type << "\r\n";
     ssOut << "Content-Length: " << content_length << "\r\n"; // 必须与实际内容长度一致
     ssOut << "Cache-Control: " << get_cache_control_header(file_path) << "\r\n";
