@@ -65,7 +65,7 @@ def check_filament_compatible_printers(vendor_folder):
     # Use rglob to recursively find .json files.
     for file_path in vendor_path.rglob("*.json"):
         try:
-            with open(file_path, 'r', encoding='UTF-8') as fp:
+            with open(file_path, 'r', encoding='utf-8-sig') as fp:
                 # Use custom hook to detect duplicates.
                 data = json.load(fp, object_pairs_hook=no_duplicates_object_pairs_hook)
         except ValueError as ve:
@@ -77,6 +77,8 @@ def check_filament_compatible_printers(vendor_folder):
             error += 1
             continue
 
+        if 'name' not in data:
+            continue  # Not a profile, such as filament_allow_list.json.
         profile_name = data['name']
         if profile_name in profiles:
             print_error(f"Duplicated profile {profile_name}: {file_path}")
@@ -142,7 +144,7 @@ def load_available_filament_profiles(profiles_dir, vendor_name):
     
     for file_path in vendor_path.rglob("*.json"):
         try:
-            with open(file_path, 'r', encoding='UTF-8') as fp:
+            with open(file_path, 'r', encoding='utf-8-sig') as fp:
                 data = json.load(fp)
                 if "name" in data:
                     profiles.add(data["name"])
@@ -179,7 +181,7 @@ def check_machine_default_materials(profiles_dir, vendor_name):
     # Check each machine profile
     for file_path in machine_dir.rglob("*.json"):
         try:
-            with open(file_path, 'r', encoding='UTF-8') as fp:
+            with open(file_path, 'r', encoding='utf-8-sig') as fp:
                 data = json.load(fp)
                 
             default_materials = None
@@ -237,7 +239,7 @@ def check_name_consistency(profiles_dir, vendor_name):
         return 0, 1
     
     try:
-        with open(vendor_file, 'r', encoding='UTF-8') as fp:
+        with open(vendor_file, 'r', encoding='utf-8-sig') as fp:
             data = json.load(fp)
     except Exception as e:
         print_error(f"Error loading vendor profile {vendor_file}: {e}")
@@ -258,7 +260,7 @@ def check_name_consistency(profiles_dir, vendor_name):
                 continue
 
             try:
-                with open(sub_file, 'r', encoding='UTF-8') as fp:
+                with open(sub_file, 'r', encoding='utf-8-sig') as fp:
                     sub_data = json.load(fp)
             except Exception as e:
                 print_error(f"Error loading profile {sub_file}: {e}")
@@ -295,7 +297,7 @@ def check_filament_id(vendor, vendor_folder):
     # Use rglob to recursively find .json files.
     for file_path in vendor_path.rglob("*.json"):
         try:
-            with open(file_path, 'r', encoding='UTF-8') as fp:
+            with open(file_path, 'r', encoding='utf-8-sig') as fp:
                 # Use custom hook to detect duplicates.
                 data = json.load(fp, object_pairs_hook=no_duplicates_object_pairs_hook)
         except ValueError as ve:

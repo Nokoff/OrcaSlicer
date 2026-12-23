@@ -107,7 +107,8 @@ TEST_CASE("OBJ face colors preserve filament IDs above sixteen", "[OBJ][MMUPaint
     ModelVolume *volume = object->add_volume(TriangleMesh(single_triangle()));
 
     constexpr unsigned char painted_state = 33;
-    REQUIRE(Model::obj_import_face_color_deal({painted_state}, painted_state, &model));
+    // Faces that use the object's own filament are left unpainted, so the object gets another one.
+    REQUIRE(Model::obj_import_face_color_deal({painted_state}, 1, &model));
     CHECK(TriangleSelector::has_facets(volume->mmu_segmentation_facets.get_data(), static_cast<EnforcerBlockerType>(painted_state)));
 }
 
