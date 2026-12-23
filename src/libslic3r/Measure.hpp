@@ -191,7 +191,7 @@ struct AssemblyAction
     bool                         can_set_feature_2_reverse_rotation{false};
     bool                         can_around_center_of_faces{false};
     bool                         has_parallel_distance{false};
-    float                        parallel_distance;
+    float                        parallel_distance{0};
     float                        angle_radian{0};
     Transform3d                  tran_for_parallel;
     Transform3d                  tran_for_center_coincidence;

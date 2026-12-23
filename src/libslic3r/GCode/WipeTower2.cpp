@@ -3188,8 +3188,11 @@ Polygon WipeTower2::extrude_solid_foundation(WipeTowerWriter2& writer, const Pol
     extrude_paths(writer, fill_lines, feedrate);
     writer.append("; CP SOLID FOUNDATION END\n");
 
-    for (const Polygon& loop : contour)
-        m_outer_wall[m_z_pos].push_back(to_polyline(loop));
+    for (const Polygon& loop : contour) {
+        Polyline shifted = to_polyline(loop);
+        shifted.translate(0, scaled(m_y_shift));
+        m_outer_wall[m_z_pos].push_back(shifted);
+    }
 
     if (contour.empty())
         return outer_wall;

@@ -1,5 +1,7 @@
 #include "TickCode.hpp"
 
+#include <algorithm>
+
 namespace Slic3r {
 namespace GUI {
 std::string TickCodeInfo::get_color_for_tick(TickCode tick, Type type, const int extruder)
@@ -31,10 +33,8 @@ std::string TickCodeInfo::get_color_for_tick(TickCode tick, Type type, const int
             const std::string &frst_color = (*m_colors)[0];
             if (before_tick_it->type == ColorChange) return opposite_two_colors(frst_color, before_tick_it->color);
 
-            auto next_tick_it = before_tick_it;
-            while (next_tick_it != ticks.end())
-                if (++next_tick_it; next_tick_it->type == ColorChange) break;
-            if (next_tick_it->type == ColorChange) return opposite_two_colors(frst_color, next_tick_it->color);
+            const auto next_tick_it = std::find_if(before_tick_it, ticks.end(), [](const TickCode &t) { return t.type == ColorChange; });
+            if (next_tick_it != ticks.end()) return opposite_two_colors(frst_color, next_tick_it->color);
 
             return opposite_one_color(frst_color);
         }
@@ -43,12 +43,9 @@ std::string TickCodeInfo::get_color_for_tick(TickCode tick, Type type, const int
         if (before_tick_it->type == ColorChange)
             frst_color = before_tick_it->color;
         else {
-            auto next_tick_it = before_tick_it;
-            while (next_tick_it != ticks.end())
-                if (++next_tick_it; next_tick_it->type == ColorChange) {
-                    frst_color = next_tick_it->color;
-                    break;
-                }
+            const auto next_tick_it = std::find_if(before_tick_it, ticks.end(), [](const TickCode &t) { return t.type == ColorChange; });
+            if (next_tick_it != ticks.end())
+                frst_color = next_tick_it->color;
         }
 
         while (before_tick_it != ticks.begin())
