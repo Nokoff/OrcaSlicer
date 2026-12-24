@@ -11,7 +11,9 @@
 #include <numeric>
 #include <queue>
 #include <unordered_map>
+#include <tbb/enumerable_thread_specific.h>
 #include <tbb/parallel_for.h>
+#include <tbb/task_arena.h>
 
 #ifndef NDEBUG
 //    #define EXPENSIVE_DEBUG_CHECKS
@@ -583,6 +585,81 @@ void TriangleSelector::get_touching_leaf_triangles(int facet_idx, const Vec3i32 
             touching_triangles.emplace_back(neighbor_idx);
 }
 
+namespace {
+// Which leaf triangles touch each other. Every row is sorted and free of duplicates. Stored in a single array, as
+// a vector per triangle is slow to allocate and to walk on large meshes.
+class LeafAdjacency
+{
+public:
+    struct Row
+    {
+        const int *first;
+        const int *last;
+        const int *begin() const { return first; }
+        const int *end() const { return last; }
+    };
+
+    // touching(leaf, out) replaces the content of out with the leaves touching the given one. Called from many threads.
+    template<typename Touching> void build(size_t triangles_count, const std::vector<int> &leaves, const Touching &touching)
+    {
+        constexpr size_t chunk_size = 8192;
+        std::vector<std::vector<std::pair<int, int>>> pairs((leaves.size() + chunk_size - 1) / chunk_size);
+        std::vector<std::atomic<uint32_t>>            cursor(triangles_count);
+        tbb::parallel_for(size_t(0), pairs.size(), [&](size_t chunk) {
+            std::vector<int> found;
+            const size_t     last = std::min(leaves.size(), (chunk + 1) * chunk_size);
+            pairs[chunk].reserve(4 * chunk_size);
+            for (size_t i = chunk * chunk_size; i < last; ++i) {
+                touching(leaves[i], found);
+                for (int other : found) {
+                    pairs[chunk].emplace_back(leaves[i], other);
+                    cursor[leaves[i]].fetch_add(1, std::memory_order_relaxed);
+                    cursor[other].fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+
+        m_begin.resize(triangles_count);
+        m_end.resize(triangles_count);
+        uint32_t total = 0;
+        for (size_t i = 0; i < triangles_count; ++i) {
+            m_begin[i] = total;
+            total += cursor[i].load(std::memory_order_relaxed);
+            cursor[i].store(m_begin[i], std::memory_order_relaxed);
+            m_end[i] = total;
+        }
+
+        // Touching is mutual, but it is only found from one side where the triangles are split differently.
+        m_items.resize(total);
+        tbb::parallel_for(size_t(0), pairs.size(), [&](size_t chunk) {
+            for (const auto &[a, b] : pairs[chunk]) {
+                m_items[cursor[a].fetch_add(1, std::memory_order_relaxed)] = b;
+                m_items[cursor[b].fetch_add(1, std::memory_order_relaxed)] = a;
+            }
+        });
+        tbb::parallel_for(tbb::blocked_range<size_t>(0, triangles_count, chunk_size), [&](const tbb::blocked_range<size_t> &range) {
+            for (size_t i = range.begin(); i < range.end(); ++i) {
+                const auto first = m_items.begin() + m_begin[i];
+                const auto last  = m_items.begin() + m_end[i];
+                std::sort(first, last);
+                m_end[i] = uint32_t(std::unique(first, last) - m_items.begin());
+            }
+        });
+    }
+
+    // For data kept alongside the rows: the number of slots, and the slot of an entry of a row.
+    size_t slots_count() const { return m_items.size(); }
+    size_t slot(const int *entry) const { return size_t(entry - m_items.data()); }
+
+    Row operator[](int tr_idx) const { return {m_items.data() + m_begin[tr_idx], m_items.data() + m_end[tr_idx]}; }
+
+private:
+    std::vector<uint32_t> m_begin;
+    std::vector<uint32_t> m_end;
+    std::vector<int>      m_items;
+};
+} // namespace
+
 int TriangleSelector::remove_small_regions(float max_area, float max_width, float blend_radius, const Transform3d &trafo, int line_state)
 {
     if (max_area <= 0.f && max_width <= 0.f)
@@ -608,26 +685,31 @@ int TriangleSelector::remove_small_regions(float max_area, float max_width, floa
         EnforcerBlockerType state = EnforcerBlockerType::NONE;
     };
 
-    int repainted_total = 0;
-    // A repainted speck can join a neighboring region and form a bigger one, so go on until nothing changes.
-    for (int pass = 0; pass < 8; ++pass) {
-        auto [neighbors, neighbors_propagated] = this->precompute_all_neighbors();
-
-        std::vector<int> leaves;
+    // The leaves and their neighbors only change when repainted triangles are merged.
+    std::vector<int> leaves;
+    LeafAdjacency    adjacency;
+    const auto       build_graph = [&]() {
+        const std::vector<Vec3i32> &neighbors            = this->all_neighbors().first;
+        const std::vector<Vec3i32> &neighbors_propagated = this->all_neighbors().second;
+        leaves.clear();
         for (int tr_idx = 0; tr_idx < int(m_triangles.size()); ++tr_idx)
             if (m_triangles[tr_idx].valid() && !m_triangles[tr_idx].is_split())
                 leaves.push_back(tr_idx);
+        adjacency.build(m_triangles.size(), leaves, [&](int tr_idx, std::vector<int> &out) {
+            this->get_touching_leaf_triangles(tr_idx, neighbors[tr_idx], neighbors_propagated[tr_idx], out);
+            out.erase(std::remove_if(out.begin(), out.end(), [&](int touching) {
+                return touching < 0 || touching == tr_idx || !m_triangles[touching].valid() || m_triangles[touching].is_split();
+            }), out.end());
+        });
+    };
 
-        std::vector<std::vector<int>> adjacency(m_triangles.size());
-        for (int tr_idx : leaves)
-            for (int touching : this->get_touching_leaf_triangles(tr_idx, neighbors[tr_idx], neighbors_propagated[tr_idx]))
-                if (touching >= 0 && touching != tr_idx && m_triangles[touching].valid() && !m_triangles[touching].is_split()) {
-                    adjacency[tr_idx].push_back(touching);
-                    adjacency[touching].push_back(tr_idx);
-                }
-        for (std::vector<int> &list : adjacency) {
-            std::sort(list.begin(), list.end());
-            list.erase(std::unique(list.begin(), list.end()), list.end());
+    int      repainted_total = 0;
+    uint64_t graph_revision  = 0;
+    // A repainted speck can join a neighboring region and form a bigger one, so go on until nothing changes.
+    for (int pass = 0; pass < 8; ++pass) {
+        if (pass == 0 || graph_revision != m_topology_revision) {
+            build_graph();
+            graph_revision = m_topology_revision;
         }
 
         // Connected regions of one state.
@@ -1091,25 +1173,22 @@ int TriangleSelector::smooth_boundaries(float radius, const Transform3d &trafo)
     this->set_edge_limit(step * m_cursor->radius);
 
     // The graph of touching unsplit triangles.
-    std::vector<int>              leaves;
-    std::vector<std::vector<int>> adjacency;
-    const auto build_graph = [&]() {
-        auto [neighbors, neighbors_propagated] = this->precompute_all_neighbors();
+    std::vector<int> leaves;
+    LeafAdjacency    adjacency;
+    const auto       build_graph = [&]() {
+        const auto  all_neighbors        = this->precompute_all_neighbors();
+        const auto &neighbors            = all_neighbors.first;
+        const auto &neighbors_propagated = all_neighbors.second;
         leaves.clear();
         for (int tr_idx = 0; tr_idx < int(m_triangles.size()); ++tr_idx)
             if (m_triangles[tr_idx].valid() && !m_triangles[tr_idx].is_split())
                 leaves.push_back(tr_idx);
-        adjacency.assign(m_triangles.size(), {});
-        for (int tr_idx : leaves)
-            for (int touching : this->get_touching_leaf_triangles(tr_idx, neighbors[tr_idx], neighbors_propagated[tr_idx]))
-                if (touching >= 0 && touching != tr_idx && m_triangles[touching].valid() && !m_triangles[touching].is_split()) {
-                    adjacency[tr_idx].push_back(touching);
-                    adjacency[touching].push_back(tr_idx);
-                }
-        for (std::vector<int> &list : adjacency) {
-            std::sort(list.begin(), list.end());
-            list.erase(std::unique(list.begin(), list.end()), list.end());
-        }
+        adjacency.build(m_triangles.size(), leaves, [&](int tr_idx, std::vector<int> &out) {
+            this->get_touching_leaf_triangles(tr_idx, neighbors[tr_idx], neighbors_propagated[tr_idx], out);
+            out.erase(std::remove_if(out.begin(), out.end(), [&](int touching) {
+                return touching < 0 || touching == tr_idx || !m_triangles[touching].valid() || m_triangles[touching].is_split();
+            }), out.end());
+        });
     };
 
     // Sample the borders between different states. The refinement and the vote are both driven by the distance to them.
@@ -1149,8 +1228,15 @@ int TriangleSelector::smooth_boundaries(float radius, const Transform3d &trafo)
         return borders.any_within(center, radius + spread);
     };
     const std::function<bool(int)> should_split_fn = should_split;
+    // Most of the mesh is nowhere near a border, so sort that part out in parallel first.
+    std::vector<char> refine(m_orig_size_indices, 0);
+    tbb::parallel_for(tbb::blocked_range<int>(0, m_orig_size_indices, 1024), [&](const tbb::blocked_range<int> &range) {
+        for (int tr_idx = range.begin(); tr_idx < range.end(); ++tr_idx)
+            refine[tr_idx] = m_triangles[tr_idx].is_split() || should_split(tr_idx);
+    });
     for (int tr_idx = 0; tr_idx < m_orig_size_indices; ++tr_idx)
-        this->refine_triangle_recursive(tr_idx, m_neighbors[tr_idx], should_split_fn);
+        if (refine[tr_idx])
+            this->refine_triangle_recursive(tr_idx, m_neighbors[tr_idx], should_split_fn);
 
     // The triangles that may change: the ones within the radius of a border.
     build_graph();
@@ -1161,17 +1247,43 @@ int TriangleSelector::smooth_boundaries(float radius, const Transform3d &trafo)
         centers[tr_idx] = (pts[0] + pts[1] + pts[2]) / 3.f;
         areas[tr_idx]   = 0.5f * (pts[1] - pts[0]).cross(pts[2] - pts[0]).norm();
     }
+    std::vector<char> in_band(leaves.size(), 0);
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, leaves.size(), 1024), [&](const tbb::blocked_range<size_t> &range) {
+        for (size_t i = range.begin(); i < range.end(); ++i)
+            in_band[i] = borders.any_within(centers[leaves[i]], radius);
+    });
     std::vector<int> band;
-    for (int tr_idx : leaves)
-        if (borders.any_within(centers[tr_idx], radius))
-            band.push_back(tr_idx);
+    for (size_t i = 0; i < leaves.size(); ++i)
+        if (in_band[i])
+            band.push_back(leaves[i]);
+
+    // What the vote below reads over and over, packed together.
+    struct Voter
+    {
+        float area  = 0.f;
+        int   state = 0;
+    };
+    std::vector<Voter> voters(m_triangles.size());
+    std::vector<float> steps(adjacency.slots_count());
+    tbb::parallel_for(tbb::blocked_range<size_t>(0, leaves.size(), 4096), [&](const tbb::blocked_range<size_t> &range) {
+        for (size_t i = range.begin(); i < range.end(); ++i) {
+            const int tr_idx = leaves[i];
+            voters[tr_idx]   = {areas[tr_idx], int(m_triangles[tr_idx].get_state())};
+            for (const int &next : adjacency[tr_idx])
+                steps[adjacency.slot(&next)] = (centers[next] - centers[tr_idx]).norm();
+        }
+    });
 
     // Every triangle of the band takes the state that wins the weighted vote of the surface around it. All votes are
     // counted on the states as they were, and applied only afterwards.
-    std::vector<float>               distance(m_triangles.size(), FLT_MAX);
-    std::vector<int>                 touched;
-    std::vector<EnforcerBlockerType> new_states(band.size());
-    for (size_t band_idx = 0; band_idx < band.size(); ++band_idx) {
+    struct Walk
+    {
+        std::vector<float> distance;
+        std::vector<int>   touched;
+    };
+    tbb::enumerable_thread_specific<Walk> walks([this] { return Walk{std::vector<float>(m_triangles.size(), FLT_MAX), {}}; });
+    std::vector<EnforcerBlockerType>      new_states(band.size());
+    const auto vote = [&](size_t band_idx, std::vector<float> &distance, std::vector<int> &touched) {
         const int origin = band[band_idx];
 
         using QueueItem = std::pair<float, int>;
@@ -1187,15 +1299,15 @@ int TriangleSelector::smooth_boundaries(float radius, const Transform3d &trafo)
                 continue;
 
             // Gaussian falloff, down to about 13% of the weight at the edge of the radius.
-            const float weight = areas[current] * std::exp(-2.f * (dist / radius) * (dist / radius));
-            const int   state  = int(m_triangles[current].get_state());
+            const float weight = voters[current].area * std::exp(-2.f * (dist / radius) * (dist / radius));
+            const int   state  = voters[current].state;
             if (auto vote = std::find_if(votes.begin(), votes.end(), [state](const auto &v) { return v.first == state; }); vote != votes.end())
                 vote->second += weight;
             else
                 votes.emplace_back(state, weight);
 
-            for (int next : adjacency[current]) {
-                const float next_dist = dist + (centers[next] - centers[current]).norm();
+            for (const int &next : adjacency[current]) {
+                const float next_dist = dist + steps[adjacency.slot(&next)];
                 if (next_dist <= radius && next_dist < distance[next]) {
                     if (distance[next] == FLT_MAX)
                         touched.push_back(next);
@@ -1221,7 +1333,16 @@ int TriangleSelector::smooth_boundaries(float radius, const Transform3d &trafo)
                 best_vote            = vote.second;
                 new_states[band_idx] = EnforcerBlockerType(vote.first);
             }
-    }
+    };
+    // Every thread needs a distance for each triangle of the mesh, so do not use too many of them.
+    tbb::task_arena arena(std::min(tbb::this_task_arena::max_concurrency(), 8));
+    arena.execute([&] {
+        tbb::parallel_for(tbb::blocked_range<size_t>(0, band.size(), 256), [&](const tbb::blocked_range<size_t> &range) {
+            Walk &walk = walks.local();
+            for (size_t band_idx = range.begin(); band_idx < range.end(); ++band_idx)
+                vote(band_idx, walk.distance, walk.touched);
+        });
+    });
 
     int changed = 0;
     for (size_t band_idx = 0; band_idx < band.size(); ++band_idx)
@@ -2206,6 +2327,19 @@ int TriangleSelector::num_facets(EnforcerBlockerType state) const
     return cnt;
 }
 
+std::vector<bool> TriangleSelector::get_used_states() const
+{
+    std::vector<bool> used;
+    for (const Triangle& tr : m_triangles)
+        if (tr.valid() && !tr.is_split()) {
+            const size_t state = size_t(tr.get_state());
+            if (state >= used.size())
+                used.resize(state + 1, false);
+            used[state] = true;
+        }
+    return used;
+}
+
 indexed_triangle_set TriangleSelector::get_facets(EnforcerBlockerType state) const
 {
     indexed_triangle_set out;
@@ -2396,13 +2530,26 @@ void TriangleSelector::get_facets_split_by_tjoints(const Vec3i32 &vertices, cons
 }
 
 std::vector<Vec2i32> TriangleSelector::get_seed_fill_contour() const {
-    std::vector<Vec2i32> edges_out;
-    for (int facet_idx : m_seed_fill_roots) {
-        const Vec3i32 neighbors = m_neighbors[facet_idx];
-        assert(this->verify_triangle_neighbors(m_triangles[facet_idx], neighbors));
-        this->get_seed_fill_contour_recursive(facet_idx, neighbors, neighbors, edges_out);
-    }
+    // The outline is drawn anew whenever the area under the cursor changes. Chunks are joined in their original order.
+    constexpr size_t                  chunk_size = 8192;
+    std::vector<std::vector<Vec2i32>> chunks((m_seed_fill_roots.size() + chunk_size - 1) / chunk_size);
+    tbb::parallel_for(size_t(0), chunks.size(), [&](size_t chunk) {
+        const size_t last = std::min(m_seed_fill_roots.size(), (chunk + 1) * chunk_size);
+        for (size_t i = chunk * chunk_size; i < last; ++i) {
+            const int     facet_idx = m_seed_fill_roots[i];
+            const Vec3i32 neighbors = m_neighbors[facet_idx];
+            assert(this->verify_triangle_neighbors(m_triangles[facet_idx], neighbors));
+            this->get_seed_fill_contour_recursive(facet_idx, neighbors, neighbors, chunks[chunk]);
+        }
+    });
 
+    size_t edges_count = 0;
+    for (const std::vector<Vec2i32> &chunk : chunks)
+        edges_count += chunk.size();
+    std::vector<Vec2i32> edges_out;
+    edges_out.reserve(edges_count);
+    for (const std::vector<Vec2i32> &chunk : chunks)
+        edges_out.insert(edges_out.end(), chunk.begin(), chunk.end());
     return edges_out;
 }
 

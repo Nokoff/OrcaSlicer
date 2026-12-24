@@ -26,6 +26,7 @@
 #include <oneapi/tbb/blocked_range.h>
 #include <oneapi/tbb/concurrent_vector.h>
 #include <oneapi/tbb/parallel_for.h>
+#include <optional>
 #include <string_view>
 #include <utility>
 
@@ -3466,11 +3467,17 @@ static std::vector<t_layer_height_range> collect_mixed_painted_z_ranges(const Pr
 
         const Transform3d volume_to_print = object_to_print * mv->get_matrix();
         constexpr coordf_t thin_band = 0.01f;
+        std::optional<TriangleSelector> selector;
         for (size_t state_idx = num_physical + 1; state_idx <= max_state; ++state_idx) {
             if (state_idx >= used_states.size() || !used_states[state_idx])
                 continue;
 
-            const auto facets = mv->mmu_segmentation_facets.get_facets_strict(*mv, static_cast<EnforcerBlockerType>(state_idx));
+            if (!selector) {
+                // Rebuilding the painting is slow on large models, so all the states share it.
+                selector.emplace(mv->mesh());
+                selector->deserialize(mv->mmu_segmentation_facets.get_data(), false);
+            }
+            const auto facets = selector->get_facets_strict(static_cast<EnforcerBlockerType>(state_idx));
             if (facets.indices.empty() || facets.vertices.empty())
                 continue;
 
@@ -3541,11 +3548,17 @@ static std::vector<MixedStateZRanges> collect_mixed_painted_z_ranges_by_state(co
 
         const Transform3d volume_to_print = object_to_print * mv->get_matrix();
         constexpr coordf_t thin_band = 0.01f;
+        std::optional<TriangleSelector> selector;
         for (size_t state_idx = num_physical + 1; state_idx <= max_state; ++state_idx) {
             if (state_idx >= used_states.size() || !used_states[state_idx])
                 continue;
 
-            const auto facets = mv->mmu_segmentation_facets.get_facets_strict(*mv, static_cast<EnforcerBlockerType>(state_idx));
+            if (!selector) {
+                // Rebuilding the painting is slow on large models, so all the states share it.
+                selector.emplace(mv->mesh());
+                selector->deserialize(mv->mmu_segmentation_facets.get_data(), false);
+            }
+            const auto facets = selector->get_facets_strict(static_cast<EnforcerBlockerType>(state_idx));
             if (facets.indices.empty() || facets.vertices.empty())
                 continue;
 

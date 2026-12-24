@@ -255,13 +255,29 @@ bool GLGizmoMeshBoolean::gizmo_event(SLAGizmoEventType action, const Vec2d& mous
         double closest_hit_squared_distance = std::numeric_limits<double>::max();
         int    closest_hit_mesh_id = -1;
 
+        const auto find_raycaster = [this](const ModelVolume* volume) -> const MeshRaycaster* {
+            if (m_c->raycaster() != nullptr)
+                for (const MeshRaycaster* raycaster : m_c->raycaster()->raycasters())
+                    if (raycaster->get_aabb_mesh().get_triangle_mesh() == &volume->mesh().its)
+                        return raycaster;
+            return nullptr;
+        };
+
         // Cast a ray on all meshes, pick the closest hit and save it for the respective mesh
         for (int mesh_id = 0; mesh_id < int(trafo_matrices.size()); ++mesh_id) {
             // Clicking the model must not turn it into the cutter; the list in the panel can.
             const bool pick_model = brush_mode || polygon_mode || m_selecting_state != MeshBooleanSelectingState::SelectTool;
             if (pick_model != mo->volumes[mesh_id]->is_model_part())
                 continue;
-            MeshRaycaster mesh_raycaster = MeshRaycaster(mo->volumes[mesh_id]->mesh_ptr());
+            // Building a raycaster of a dense part takes a noticeable while, which a brush stroke would pay for on every
+            // mouse move. The tool keeps one of each model part.
+            std::unique_ptr<MeshRaycaster> own_raycaster;
+            const MeshRaycaster*           part_raycaster = mo->volumes[mesh_id]->is_model_part() ? find_raycaster(mo->volumes[mesh_id]) : nullptr;
+            if (part_raycaster == nullptr) {
+                own_raycaster  = std::make_unique<MeshRaycaster>(mo->volumes[mesh_id]->mesh_ptr());
+                part_raycaster = own_raycaster.get();
+            }
+            const MeshRaycaster& mesh_raycaster = *part_raycaster;
             const auto* clipping_plane = m_c->object_clipper()->get_clipping_plane();
             const bool has_hit = polygon_mode
                 ? mesh_raycaster.closest_hit(mouse_position, trafo_matrices[mesh_id], camera, hit, normal, clipping_plane)

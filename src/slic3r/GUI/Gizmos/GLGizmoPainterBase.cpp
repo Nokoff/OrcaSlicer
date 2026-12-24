@@ -460,7 +460,8 @@ void GLGizmoPainterBase::render_collab_overlay()
     const float canvas_w = float(m_parent.get_canvas_size().get_width());
     const float margin   = 10.0f * m_parent.get_scale();
 
-    BOOST_LOG_TRIVIAL(warning) << "CollabOverlay: " << cursors.size() << " active painter(s), canvas width "
+    // Runs on every frame.
+    BOOST_LOG_TRIVIAL(trace) << "CollabOverlay: " << cursors.size() << " active painter(s), canvas width "
                                << canvas_w << ", anchoring at x=" << (canvas_w - margin);
 
     // Pivot (1,0) anchors the window by its own top-right corner, so it grows

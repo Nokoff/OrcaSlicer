@@ -19,6 +19,7 @@
 
 
 #include <GL/glew.h>
+#include <tbb/parallel_for.h>
 #include <algorithm>
 #include <atomic>
 #include <boost/log/trivial.hpp>
@@ -1622,10 +1623,19 @@ void GLGizmoMmuSegmentation::init_model_triangle_selectors()
     if (mo == nullptr)
         return;
 
-    for (const ModelVolume *mv : mo->volumes) {
-        if (!mv->is_model_part())
-            continue;
+    std::vector<const ModelVolume*> parts;
+    for (const ModelVolume *mv : mo->volumes)
+        if (mv->is_model_part()) {
+            parts.push_back(mv);
+            m_volumes_extruder_idxs.push_back(mv->extruder_id());
+            m_selector_sources.push_back({ mv->id(), mv->mesh_ptr() });
+        }
 
+    // Reading in the painting of a dense mesh takes a while, so do it for all parts of the object in parallel.
+    const EnforcerBlockerType max_ebt = (EnforcerBlockerType)std::min(m_extruders_colors.size(), (size_t)EnforcerBlockerType::ExtruderMax);
+    m_triangle_selectors.resize(parts.size());
+    tbb::parallel_for(size_t(0), parts.size(), [&](size_t part_idx) {
+        const ModelVolume *mv = parts[part_idx];
         int extruder_idx = (mv->extruder_id() > 0) ? mv->extruder_id() - 1 : 0;
         extruder_idx = std::min(extruder_idx, int(m_extruders_colors.size()) - 1);
         std::vector<ColorRGBA> ebt_colors;
@@ -1633,17 +1643,13 @@ void GLGizmoMmuSegmentation::init_model_triangle_selectors()
         ebt_colors.insert(ebt_colors.end(), m_extruders_colors.begin(), m_extruders_colors.end());
 
         // This mesh does not account for the possible Z up SLA offset.
-        const TriangleMesh* mesh = &mv->mesh();
-        m_triangle_selectors.emplace_back(
-            std::make_unique<TriangleSelectorPatch>(*mesh, ebt_colors, 0.2, true));
+        auto selector = std::make_unique<TriangleSelectorPatch>(mv->mesh(), ebt_colors, 0.2, true);
         // Reset of TriangleSelector is done inside TriangleSelectorMmGUI's constructor, so we don't need it to perform it again in deserialize().
-        EnforcerBlockerType max_ebt = (EnforcerBlockerType)std::min(m_extruders_colors.size(), (size_t)EnforcerBlockerType::ExtruderMax);
-        m_triangle_selectors.back()->deserialize(mv->mmu_segmentation_facets.get_data(), false, max_ebt);
-        m_triangle_selectors.back()->request_update_render_data();
-        m_triangle_selectors.back()->set_wireframe_needed(true);
-        m_volumes_extruder_idxs.push_back(mv->extruder_id());
-        m_selector_sources.push_back({ mv->id(), mv->mesh_ptr() });
-    }
+        selector->deserialize(mv->mmu_segmentation_facets.get_data(), false, max_ebt);
+        selector->request_update_render_data();
+        selector->set_wireframe_needed(true);
+        m_triangle_selectors[part_idx] = std::move(selector);
+    });
 }
 
 void GLGizmoMmuSegmentation::update_triangle_selectors_colors()

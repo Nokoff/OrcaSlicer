@@ -3887,6 +3887,11 @@ ModelInstanceEPrintVolumeState ModelInstance::calc_print_volume_state(const Buil
 
 indexed_triangle_set FacetsAnnotation::get_facets(const ModelVolume& mv, EnforcerBlockerType type) const
 {
+    // Unpainted roots are not stored, so only NONE can exist without being found in the data.
+    // Avoid rebuilding the painting of the whole mesh when there is nothing to extract from it.
+    if (type != EnforcerBlockerType::NONE && !TriangleSelector::has_facets(m_data, type))
+        return {};
+
     TriangleSelector selector(mv.mesh());
     // Reset of TriangleSelector is done inside TriangleSelector's constructor, so we don't need it to perform it again in deserialize().
     selector.deserialize(m_data, false);
@@ -3922,6 +3927,11 @@ void FacetsAnnotation::remap_enforcer_block_types(const ModelVolume& mv,
 
 indexed_triangle_set FacetsAnnotation::get_facets_strict(const ModelVolume& mv, EnforcerBlockerType type) const
 {
+    // Unpainted roots are not stored, so only NONE can exist without being found in the data.
+    // Avoid rebuilding the painting of the whole mesh when there is nothing to extract from it.
+    if (type != EnforcerBlockerType::NONE && !TriangleSelector::has_facets(m_data, type))
+        return {};
+
     TriangleSelector selector(mv.mesh());
     // Reset of TriangleSelector is done inside TriangleSelector's constructor, so we don't need it to perform it again in deserialize().
     selector.deserialize(m_data, false);

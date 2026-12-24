@@ -1229,8 +1229,14 @@ static inline std::vector<std::vector<ExPolygons>> segmentation_top_and_bottom_l
         for (const ModelVolume *mv : print_object.model_object()->volumes)
             if (mv->is_model_part()) {
                 const Transform3d volume_trafo = object_trafo * mv->get_matrix();
-                for (size_t extruder_idx = 0; extruder_idx < num_facets_states; ++extruder_idx) {
-                    const indexed_triangle_set painted = extract_facets_info(*mv).facets_annotation.get_facets_strict(*mv, EnforcerBlockerType(extruder_idx));
+                // Rebuild the painting of the volume only once, and skip the colors that it does not use.
+                TriangleSelector selector(mv->mesh());
+                selector.deserialize(extract_facets_info(*mv).facets_annotation.get_data(), false);
+                const std::vector<bool> used_states = selector.get_used_states();
+                for (size_t extruder_idx = 0; extruder_idx < std::min(num_facets_states, used_states.size()); ++extruder_idx) {
+                    if (!used_states[extruder_idx])
+                        continue;
+                    const indexed_triangle_set painted = selector.get_facets_strict(EnforcerBlockerType(extruder_idx));
 #ifdef MM_SEGMENTATION_DEBUG_TOP_BOTTOM
                     {
                         static int iRun = 0;
@@ -2048,12 +2054,25 @@ std::vector<std::vector<ExPolygons>> segmentation_by_painting(const PrintObject 
 
     BOOST_LOG_TRIVIAL(debug) << "Print object segmentation - Projection of painted triangles - Begin";
     for (const ModelVolume *mv : print_object.model_object()->volumes) {
+        if (!mv->is_model_part())
+            continue;
+
         const ModelVolumeFacetsInfo facets_info = extract_facets_info(*mv);
-        tbb::parallel_for(tbb::blocked_range<size_t>(1, num_facets_states), [&mv, &print_object, &facets_info, &layers, &edge_grids, &painted_lines, &painted_lines_mutex, &input_expolygons, &throw_on_cancel_callback](const tbb::blocked_range<size_t> &range) {
+        if (facets_info.facets_annotation.empty())
+            continue;
+
+        // Extract all the colors at once: rebuilding the painting of the whole mesh for each of them is slow on large models.
+        std::vector<indexed_triangle_set> facets_per_state;
+        facets_info.facets_annotation.get_facets(*mv, facets_per_state);
+        const size_t end_state = std::min(num_facets_states, facets_per_state.size());
+        if (end_state <= 1)
+            continue;
+
+        tbb::parallel_for(tbb::blocked_range<size_t>(1, end_state), [&mv, &print_object, &facets_per_state, &layers, &edge_grids, &painted_lines, &painted_lines_mutex, &input_expolygons, &throw_on_cancel_callback](const tbb::blocked_range<size_t> &range) {
             for (size_t extruder_idx = range.begin(); extruder_idx < range.end(); ++extruder_idx) {
                 throw_on_cancel_callback();
-                const indexed_triangle_set custom_facets = facets_info.facets_annotation.get_facets(*mv, EnforcerBlockerType(extruder_idx));
-                if (!mv->is_model_part() || custom_facets.indices.empty())
+                const indexed_triangle_set &custom_facets = facets_per_state[extruder_idx];
+                if (custom_facets.indices.empty())
                     continue;
 
                 const Transform3f tr = print_object.trafo().cast<float>() * mv->get_matrix().cast<float>();

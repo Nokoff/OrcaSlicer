@@ -948,3 +948,35 @@ TEST_CASE("Simplification retains split paint and unpainted areas inside a coars
     }
 }
 
+
+TEST_CASE("Colors of a volume are extracted only when they are there", "[TriangleSelector][MMUPaint]")
+{
+    Model        model;
+    ModelVolume* volume = model.add_object()->add_volume(make_cube(10., 10., 10.));
+    using State         = EnforcerBlockerType;
+
+    SECTION("nothing painted")
+    {
+        CHECK(volume->mmu_segmentation_facets.get_facets(*volume, State::Extruder2).indices.empty());
+        CHECK(volume->mmu_segmentation_facets.get_facets_strict(*volume, State::Extruder2).indices.empty());
+        // Unpainted facets are still handed out.
+        CHECK(volume->mmu_segmentation_facets.get_facets(*volume, State::NONE).indices.size() == 12);
+    }
+    SECTION("one facet painted")
+    {
+        TriangleSelector selector(volume->mesh());
+        selector.set_facet(3, State::Extruder2);
+        volume->mmu_segmentation_facets.set(selector);
+
+        CHECK(volume->mmu_segmentation_facets.get_facets(*volume, State::Extruder2).indices.size() == 1);
+        CHECK(volume->mmu_segmentation_facets.get_facets_strict(*volume, State::Extruder2).indices.size() == 1);
+        CHECK(volume->mmu_segmentation_facets.get_facets(*volume, State::Extruder1).indices.empty());
+        CHECK(volume->mmu_segmentation_facets.get_facets(*volume, State::NONE).indices.size() == 11);
+
+        const std::vector<bool> used = selector.get_used_states();
+        REQUIRE(used.size() == size_t(State::Extruder2) + 1);
+        CHECK(used[size_t(State::NONE)]);
+        CHECK_FALSE(used[size_t(State::Extruder1)]);
+        CHECK(used[size_t(State::Extruder2)]);
+    }
+}

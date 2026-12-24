@@ -11,6 +11,7 @@
 #include "libslic3r/PresetBundle.hpp"
 
 #include <GL/glew.h>
+#include <tbb/parallel_for.h>
 
 namespace Slic3r {
 namespace GUI {
@@ -218,16 +219,21 @@ void Raycaster::on_update()
         return;
 
     std::vector<const TriangleMesh*> meshes;
-    const std::vector<ModelVolume*>& mvs = mo->volumes;
-    for (const ModelVolume* mv : mvs) {
-        if (mv->is_model_part())
+    std::vector<std::shared_ptr<const TriangleMesh>> shared_meshes;
+    for (const ModelVolume* mv : mo->volumes) {
+        if (mv->is_model_part()) {
             meshes.push_back(&mv->mesh());
+            shared_meshes.push_back(mv->mesh_ptr());
+        }
     }
 
     if (meshes != m_old_meshes) {
         m_raycasters.clear();
-        for (const TriangleMesh* mesh : meshes)
-            m_raycasters.emplace_back(new MeshRaycaster(std::make_shared<const TriangleMesh>(*mesh)));
+        m_raycasters.resize(meshes.size());
+        // The raycasters share the meshes of the parts. An object of many parts is prepared in parallel.
+        tbb::parallel_for(size_t(0), meshes.size(), [this, &shared_meshes](size_t i) {
+            m_raycasters[i] = std::make_unique<MeshRaycaster>(shared_meshes[i]);
+        });
         m_old_meshes = meshes;
     }
 }

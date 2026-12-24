@@ -23,6 +23,9 @@
 #include <algorithm>
 #include <type_traits>
 
+#include <tbb/blocked_range.h>
+#include <tbb/parallel_reduce.h>
+
 #include <boost/log/trivial.hpp>
 #include <boost/nowide/cstdio.hpp>
 #include <boost/predef/other/endian.h>
@@ -439,10 +442,18 @@ BoundingBoxf3 TriangleMesh::bounding_box() const
 
 BoundingBoxf3 TriangleMesh::transformed_bounding_box(const Transform3d &trafo) const
 {
-    BoundingBoxf3 bbox;
-    for (const stl_vertex &v : this->its.vertices)
-        bbox.merge(trafo * v.cast<double>());
-    return bbox;
+    // Called while objects are being moved, so do not let large meshes stall the UI.
+    return tbb::parallel_reduce(
+        tbb::blocked_range<size_t>(0, this->its.vertices.size(), 16384), BoundingBoxf3(),
+        [this, &trafo](const tbb::blocked_range<size_t> &range, BoundingBoxf3 bbox) {
+            for (size_t i = range.begin(); i < range.end(); ++i)
+                bbox.merge(trafo * this->its.vertices[i].cast<double>());
+            return bbox;
+        },
+        [](BoundingBoxf3 a, const BoundingBoxf3 &b) {
+            a.merge(b); // Leaves a unchanged if b is not defined.
+            return a;
+        });
 }
 
 BoundingBoxf3 TriangleMesh::transformed_bounding_box(const Transform3d& trafod, double world_min_z) const
