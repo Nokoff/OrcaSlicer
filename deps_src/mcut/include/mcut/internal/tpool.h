@@ -191,6 +191,13 @@ public:
             tail->next = std::move(p);
             tail = new_tail;
         }
+        {
+            // Orca: the consumer checks for data while holding head_mutex, but data is added under tail_mutex only.
+            // Without passing through head_mutex here, the notification could arrive between that check and the
+            // consumer going to sleep. It would be lost and both threads would wait forever. The lock is taken after
+            // tail_mutex was released, as the consumer locks head_mutex first and tail_mutex second.
+            std::lock_guard<std::mutex> head_lock(head_mutex);
+        }
         data_cond.notify_one();
     }
 

@@ -73,6 +73,8 @@ if(UNIX AND NOT APPLE)
     target_link_options(${_TEST_NAME}_tests PRIVATE "-Wl,--no-as-needed")
 endif()
 target_link_libraries(${_TEST_NAME}_tests PRIVATE ${TEST_LINK_LIBS})
+# test_brush_stroke.cpp tests the job queue of mcut, which is an internal header of that library.
+target_include_directories(${_TEST_NAME}_tests PRIVATE ${CMAKE_SOURCE_DIR}/deps_src/mcut/include)
 if (WIN32)
     target_link_libraries(${_TEST_NAME}_tests PRIVATE bcrypt.lib crypt32.lib)
 endif()

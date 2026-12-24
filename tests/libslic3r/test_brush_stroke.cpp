@@ -1,9 +1,14 @@
 ﻿#include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include <atomic>
+#include <chrono>
+#include <thread>
+
 #include <cmath>
 #include <random>
 
+#include "mcut/internal/tpool.h"
 #include "libslic3r/BrushStroke.hpp"
 #include "libslic3r/MeshBoolean.hpp"
 
@@ -219,4 +224,36 @@ TEST_CASE("A cutter that misses a part leaves it unchanged", "[MeshBoolean]")
     CHECK(difference_left_source_unchanged(part, rest));
     REQUIRE(intersect_brush_cutters(part, { cutter }, removed));
     CHECK(removed.mesh.empty());
+}
+
+// A lost wake-up left the cutting library waiting for itself, and the application frozen in the middle of a cut.
+TEST_CASE("Jobs handed to the mesh cutting threads are never missed", "[MeshBoolean]")
+{
+    constexpr int          jobs = 200000;
+    std::atomic<bool>      done{false};
+    std::atomic<int>       last_job{-1};
+    thread_safe_queue<int> queue;
+    queue.set_done_ptr(&done);
+
+    std::thread worker([&] {
+        while (!done) {
+            int job = -1;
+            if (!queue.try_pop(job))
+                queue.wait_and_pop(job);
+            if (!done)
+                last_job = job;
+        }
+    });
+
+    bool missed = false;
+    for (int job = 0; job < jobs && !missed; ++job) {
+        queue.push(job);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (last_job != job && !missed)
+            missed = std::chrono::steady_clock::now() > deadline;
+    }
+    done = true;
+    queue.disrupt_wait_for_data();
+    worker.join();
+    CHECK_FALSE(missed);
 }
