@@ -1,5 +1,6 @@
 #include "CollabServer.hpp"
 
+#include <chrono>
 #include <deque>
 
 #include <boost/log/trivial.hpp>
@@ -188,8 +189,17 @@ void CollabServer::accept_next()
 {
     m_acceptor->async_accept([this](boost::system::error_code ec, tcp::socket socket) {
         if (ec) {
-            if (m_running.load())
-                BOOST_LOG_TRIVIAL(warning) << "CollabServer: accept failed: " << ec.message();
+            if (!m_running.load() || ec == net::error::operation_aborted)
+                return;
+            // Transient, typically a guest that gave up before being accepted.
+            // Keep listening, otherwise nobody could join anymore. Wait a moment
+            // to not spin should the error persist (e.g. out of file handles).
+            BOOST_LOG_TRIVIAL(warning) << "CollabServer: accept failed: " << ec.message();
+            auto timer = std::make_shared<net::steady_timer>(*m_ioc, std::chrono::milliseconds(200));
+            timer->async_wait([this, timer](boost::system::error_code) {
+                if (m_running.load())
+                    accept_next();
+            });
             return;
         }
         std::string remote;

@@ -10,6 +10,7 @@ namespace net       = boost::asio;
 using tcp           = net::ip::tcp;
 
 static constexpr std::size_t MAX_MESSAGE_SIZE = 512ull * 1024ull * 1024ull;
+static constexpr auto        CONNECT_TIMEOUT  = std::chrono::seconds(15);
 
 void CollabClient::connect(const std::string &host, unsigned short port)
 {
@@ -20,36 +21,76 @@ void CollabClient::connect(const std::string &host, unsigned short port)
     m_ioc = std::make_unique<net::io_context>();
     m_ws  = std::make_unique<websocket::stream<tcp::socket>>(*m_ioc);
 
-    m_io_thread = std::thread([this, host, port]() {
-        try {
-            tcp::resolver resolver(*m_ioc);
-            const auto results = resolver.resolve(host, std::to_string(port));
-            net::connect(m_ws->next_layer(), results);
+    // Everything below is asynchronous, so that disconnect() can interrupt it at
+    // any time by stopping the io context. A blocking connect to a host which does
+    // not answer would keep disconnect(), and with it the UI, waiting for minutes.
+    m_resolver      = std::make_unique<tcp::resolver>(*m_ioc);
+    m_connect_timer = std::make_unique<net::steady_timer>(*m_ioc);
+
+    m_connect_timer->expires_after(CONNECT_TIMEOUT);
+    m_connect_timer->async_wait([this](beast::error_code ec) {
+        if (ec)
+            return; // Cancelled, the connection was established in time.
+        // Aborts the pending connect, which then reports the failure.
+        m_connect_timed_out = true;
+        m_resolver->cancel();
+        beast::error_code ignored;
+        m_ws->next_layer().close(ignored);
+    });
+
+    m_resolver->async_resolve(host, std::to_string(port), [this, host, port](beast::error_code ec, tcp::resolver::results_type results) {
+        if (ec || m_connect_timed_out) {
+            handle_connect_failure(ec);
+            return;
+        }
+        net::async_connect(m_ws->next_layer(), results, [this, host, port](beast::error_code ec, const tcp::endpoint &) {
+            if (ec || m_connect_timed_out) {
+                handle_connect_failure(ec);
+                return;
+            }
+            // The websocket stream applies its own timeout from here on.
+            m_connect_timer->cancel();
 
             m_ws->read_message_max(MAX_MESSAGE_SIZE);
             m_ws->set_option(websocket::stream_base::timeout::suggested(beast::role_type::client));
             m_ws->set_option(websocket::stream_base::decorator([](websocket::request_type &req) {
                 req.set(beast::http::field::user_agent, "OrcaSlicer-Collab");
             }));
-            m_ws->handshake(host + ":" + std::to_string(port), "/");
+            m_ws->async_handshake(host + ":" + std::to_string(port), "/", [this, host, port](beast::error_code ec) {
+                if (ec) {
+                    handle_connect_failure(ec);
+                    return;
+                }
+                BOOST_LOG_TRIVIAL(warning) << "CollabClient: websocket handshake OK to " << host << ":" << port;
+                m_connected.store(true);
+                if (m_on_connect)
+                    m_on_connect(true, std::string());
+                read_next();
+            });
+        });
+    });
 
-            BOOST_LOG_TRIVIAL(warning) << "CollabClient: websocket handshake OK to " << host << ":" << port;
-            m_connected.store(true);
-            if (m_on_connect)
-                m_on_connect(true, std::string());
-
-            read_next();
+    m_io_thread = std::thread([this]() {
+        try {
             m_ioc->run();
         } catch (const std::exception &e) {
-            BOOST_LOG_TRIVIAL(warning) << "CollabClient: connection failed: " << e.what();
-            if (!m_connected.load()) {
-                if (m_on_connect)
-                    m_on_connect(false, e.what());
-            } else {
+            BOOST_LOG_TRIVIAL(error) << "CollabClient io thread exception: " << e.what();
+            if (m_connected.load())
                 handle_disconnect();
-            }
+            else if (!m_stopping.load() && m_on_connect)
+                m_on_connect(false, e.what());
         }
     });
+}
+
+void CollabClient::handle_connect_failure(boost::beast::error_code ec)
+{
+    m_connect_timer->cancel();
+    if (m_connect_timed_out)
+        ec = net::error::timed_out;
+    BOOST_LOG_TRIVIAL(warning) << "CollabClient: connection failed: " << ec.message();
+    if (!m_stopping.load() && m_on_connect)
+        m_on_connect(false, ec.message());
 }
 
 void CollabClient::disconnect()
@@ -71,6 +112,10 @@ void CollabClient::disconnect()
 
     m_connected.store(false);
     m_send_queue.clear();
+    m_buffer.consume(m_buffer.size());
+    m_connect_timed_out = false;
+    m_connect_timer.reset();
+    m_resolver.reset();
     m_ws.reset();
     m_ioc.reset();
 }

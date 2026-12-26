@@ -11,6 +11,7 @@ add_executable(${_TEST_NAME}_tests
     PartPlate_test.cpp
     LargeMeshLoad_test.cpp
     LocalRequest_test.cpp
+    CollabConnection_test.cpp
     ProjectPaths_test.cpp
     ../../src/app_common/SentryWrapper.cpp
     ../../src/app_common/bury_point.cpp

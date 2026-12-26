@@ -1,9 +1,10 @@
 #include "CollabSession.hpp"
 
-#include <fstream>
+#include <cstring>
 
 #include <boost/filesystem.hpp>
 #include <boost/log/trivial.hpp>
+#include <boost/nowide/fstream.hpp>
 
 #include <wx/string.h>
 
@@ -156,8 +157,16 @@ bool CollabSession::start_hosting(const std::string &user_name, std::string &err
         if (msg.is_discarded() || !msg.is_object())
             return;
         wxGetApp().CallAfter([weak, client_id, msg]() {
-            if (auto self = weak.lock(); self && self->m_active)
+            auto self = weak.lock();
+            if (!self || !self->m_active)
+                return;
+            // Fields of an unexpected type make the json accessors throw. That must
+            // not take down the application of whoever receives the message.
+            try {
                 self->handle_server_message(client_id, msg);
+            } catch (const std::exception &e) {
+                BOOST_LOG_TRIVIAL(error) << "CollabSession: ignoring malformed message from client " << client_id << ": " << e.what();
+            }
         });
     });
     m_server->set_disconnect_callback([weak](int client_id) {
@@ -207,8 +216,14 @@ bool CollabSession::start_joining(const SessionLink &link, const std::string &us
         if (msg.is_discarded() || !msg.is_object())
             return;
         wxGetApp().CallAfter([weak, msg]() {
-            if (auto self = weak.lock(); self && self->m_active)
+            auto self = weak.lock();
+            if (!self || !self->m_active)
+                return;
+            try {
                 self->handle_client_message(msg);
+            } catch (const std::exception &e) {
+                BOOST_LOG_TRIVIAL(error) << "CollabSession: ignoring malformed message from the host: " << e.what();
+            }
         });
     });
     m_client->set_disconnect_callback([weak]() {
@@ -413,10 +428,13 @@ void CollabSession::host_send_project(int client_id)
                            boost::filesystem::unique_path("orca_collab_%%%%%%%%.3mf");
     if (plater->export_3mf(temp_path, SaveStrategy::Silence) < 0) {
         BOOST_LOG_TRIVIAL(error) << "CollabSession: failed to export project for transfer";
+        // Do not leave the guest waiting for a project which never arrives.
+        m_server->send_to(client_id, json{{"type", MsgType::Error}, {"message", "The host could not export the project."}}.dump());
+        m_server->close_client(client_id);
         return;
     }
 
-    std::ifstream file(temp_path.string(), std::ios::binary);
+    boost::nowide::ifstream file(temp_path.string(), std::ios::binary);
     std::string content((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
     file.close();
     boost::system::error_code ec;
@@ -835,20 +853,29 @@ void CollabSession::apply_project(const std::string &project_name, const std::st
 
     std::string safe_name = project_name.empty() ? std::string("collab_project") : project_name;
     for (char &c : safe_name)
-        if (c == '/' || c == '\\' || c == ':')
+        if (std::strchr("/\\:*?\"<>|%", c) != nullptr || (unsigned char) c < 0x20)
             c = '_';
     const auto temp_path = boost::filesystem::temp_directory_path() /
                            boost::filesystem::unique_path("orca_collab_%%%%%%%%_" + safe_name + ".3mf");
     {
-        std::ofstream file(temp_path.string(), std::ios::binary);
+        // nowide: the project name and the temp folder may contain non-ASCII characters.
+        boost::nowide::ofstream file(temp_path.string(), std::ios::binary);
         file.write(content.data(), std::streamsize(content.size()));
+        file.close();
+        if (!file) {
+            boost::system::error_code ec;
+            boost::filesystem::remove(temp_path, ec);
+            end_session_with_notice(_u8L("Could not save the project received from the host."));
+            return;
+        }
     }
 
+    bool loaded = false;
     m_applying_project = true;
     try {
         plater->new_project(true /* skip_confirm */, true /* silent */);
-        plater->load_files(std::vector<boost::filesystem::path>{temp_path},
-                           LoadStrategy::LoadModel | LoadStrategy::LoadConfig | LoadStrategy::Silence);
+        loaded = !plater->load_files(std::vector<boost::filesystem::path>{temp_path},
+                                     LoadStrategy::LoadModel | LoadStrategy::LoadConfig | LoadStrategy::Silence).empty();
     } catch (const std::exception &e) {
         BOOST_LOG_TRIVIAL(error) << "CollabSession: failed to load received project: " << e.what();
     }
@@ -856,6 +883,11 @@ void CollabSession::apply_project(const std::string &project_name, const std::st
 
     boost::system::error_code ec;
     boost::filesystem::remove(temp_path, ec);
+
+    if (!loaded) {
+        end_session_with_notice(_u8L("The project received from the host has no objects or could not be loaded."));
+        return;
+    }
 
     baseline_synced_timestamps();
     notify(_u8L("Project received from the host. Happy painting!"));

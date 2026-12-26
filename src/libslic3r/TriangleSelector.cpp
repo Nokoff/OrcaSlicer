@@ -2768,7 +2768,7 @@ void TriangleSelector::deserialize(const TriangleSplittingData& data,
     if (needs_reset)
         reset(); // dump any current state
     for (auto [triangle_id, ibit] : data.triangles_to_split) {
-        if (triangle_id >= int(m_triangles.size())) {
+        if (triangle_id < 0 || triangle_id >= int(m_triangles.size())) {
             BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << "array bound:error:triangle_id >= int(m_triangles.size())";
             return;
         }
@@ -2798,9 +2798,12 @@ void TriangleSelector::deserialize_root(const TriangleSplittingData    &data,
                                         std::vector<DeserializeParent> &parents)
 {
     assert(triangle_id < int(m_triangles.size()));
-    assert(ibit < int(data.bitstream.size()));
+    // A truncated stream (damaged 3MF, malformed network message) reads as unpainted leaves,
+    // which completes the pending splits instead of reading past the end.
     auto next_nibble = [&data, &ibit]() {
         int n = 0;
+        if (ibit < 0 || size_t(ibit) + 4 > data.bitstream.size())
+            return n;
         for (int i = 0; i < 4; ++ i)
             n |= data.bitstream[ibit ++] << i;
         return n;
@@ -3033,8 +3036,11 @@ void TriangleSelector::TriangleSplittingData::update_used_states(const size_t bi
     size_t nibble_idx = bitstream_start_idx;
 
     auto read_next_nibble = [&data_bitstream = std::as_const(this->bitstream), &nibble_idx]() -> uint8_t {
-        assert(nibble_idx + 3 < data_bitstream.size());
         uint8_t code = 0;
+        if (nibble_idx + 4 > data_bitstream.size()) {
+            nibble_idx = data_bitstream.size();
+            return code;
+        }
         for (size_t bit_idx = 0; bit_idx < 4; ++bit_idx)
             code |= data_bitstream[nibble_idx++] << bit_idx;
         return code;
@@ -3073,9 +3079,11 @@ bool TriangleSelector::has_facets(const TriangleSplittingData &data, const Enfor
 
     for (const TriangleBitStreamMapping &triangle_id_and_ibit : data.triangles_to_split) {
         int ibit = triangle_id_and_ibit.bitstream_start_idx;
-        assert(ibit < int(data.bitstream.size()));
+        // A truncated stream reads as unpainted leaves, see deserialize_root().
         auto next_nibble = [&data, &ibit = ibit]() {
             int n = 0;
+            if (ibit < 0 || size_t(ibit) + 4 > data.bitstream.size())
+                return n;
             for (int i = 0; i < 4; ++ i)
                 n |= data.bitstream[ibit ++] << i;
             return n;

@@ -2,6 +2,7 @@
 #define slic3r_CollabClient_hpp_
 
 #include <atomic>
+#include <chrono>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -46,9 +47,13 @@ private:
     void read_next();
     void write_next();
     void handle_disconnect();
+    void handle_connect_failure(boost::beast::error_code ec);
 
     std::unique_ptr<boost::asio::io_context> m_ioc;
     std::unique_ptr<boost::beast::websocket::stream<boost::asio::ip::tcp::socket>> m_ws;
+    std::unique_ptr<boost::asio::ip::tcp::resolver> m_resolver;
+    std::unique_ptr<boost::asio::steady_timer>      m_connect_timer;
+    bool              m_connect_timed_out { false }; // io thread only
     std::thread       m_io_thread;
     std::atomic<bool> m_connected { false };
     std::atomic<bool> m_stopping { false };

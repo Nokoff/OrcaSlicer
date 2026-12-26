@@ -980,3 +980,31 @@ TEST_CASE("Colors of a volume are extracted only when they are there", "[Triangl
         CHECK(used[size_t(State::Extruder2)]);
     }
 }
+
+TEST_CASE("Truncated or damaged painting data is read without running past its end", "[TriangleSelector][MMUPaint]")
+{
+    const TriangleMesh mesh(its_make_cube(10., 10., 10.));
+    TriangleSelector   selector(mesh);
+    for (int facet = 0; facet < int(mesh.its.indices.size()); ++facet)
+        selector.set_facet(facet, static_cast<EnforcerBlockerType>(40 + facet));
+    const auto complete = selector.serialize();
+
+    for (size_t bits = 0; bits < complete.bitstream.size(); bits += 4) {
+        auto data = complete;
+        data.bitstream.resize(bits);
+        data.bitstream.shrink_to_fit();
+        data.reset_used_states();
+        for (const auto& mapping : data.triangles_to_split)
+            data.update_used_states(size_t(mapping.bitstream_start_idx));
+        TriangleSelector::has_facets(data, static_cast<EnforcerBlockerType>(200));
+        TriangleSelector restored(mesh);
+        REQUIRE_NOTHROW(restored.deserialize(data, true, static_cast<EnforcerBlockerType>(60)));
+    }
+
+    // Data which belongs to another mesh is refused as a whole.
+    auto negative = complete;
+    negative.triangles_to_split.back().triangle_idx = -1;
+    TriangleSelector restored(mesh);
+    REQUIRE_NOTHROW(restored.deserialize(negative, true, static_cast<EnforcerBlockerType>(60)));
+    CHECK_FALSE(restored.has_facets(static_cast<EnforcerBlockerType>(41)));
+}
