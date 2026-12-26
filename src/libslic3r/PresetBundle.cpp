@@ -12,6 +12,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cctype>
+#include <cmath>
+#include <optional>
 #include <cstdlib>
 #include <set>
 #include <fstream>
@@ -20,6 +22,7 @@
 #include <boost/filesystem.hpp>
 #include <boost/algorithm/clamp.hpp>
 #include <boost/algorithm/string/predicate.hpp>
+#include <boost/lexical_cast/try_lexical_convert.hpp>
 #include <boost/range/adaptor/transformed.hpp>
 #include <boost/nowide/cstdio.hpp>
 #include <boost/nowide/fstream.hpp>
@@ -1831,6 +1834,37 @@ void PresetBundle::load_installed_sla_materials(AppConfig &config)
         preset.set_visible_from_appconfig(config);
 }
 
+// Settings which cannot be parsed keep their defaults. An exception here would fail the start of the application.
+static void load_flush_settings(const AppConfig &config, const std::string &printer_name, DynamicPrintConfig &project_config)
+{
+    auto parse = [](const std::string &str) -> std::optional<double> {
+        double value;
+        if (boost::conversion::try_lexical_convert(str, value) && std::isfinite(value) && value >= 0.)
+            return value;
+        BOOST_LOG_TRIVIAL(error) << "Ignoring invalid flush setting \"" << str << "\"";
+        return std::nullopt;
+    };
+    for (const char *key : {"flush_volumes_matrix", "flush_volumes_vector"}) {
+        if (!config.has_printer_setting(printer_name, key))
+            continue;
+        std::vector<std::string> items;
+        boost::algorithm::split(items, config.get_printer_setting(printer_name, key), boost::algorithm::is_any_of("|"));
+        std::vector<double> values;
+        values.reserve(items.size());
+        for (const std::string &item : items) {
+            const std::optional<double> value = parse(item);
+            if (!value)
+                break;
+            values.emplace_back(*value);
+        }
+        if (values.size() == items.size())
+            project_config.option<ConfigOptionFloats>(key)->values = std::move(values);
+    }
+    if (const std::string multiplier = config.has("app", "flush_multiplier") ? config.get("app", "flush_multiplier") : std::string(); !multiplier.empty())
+        if (const std::optional<double> value = parse(multiplier))
+            project_config.option<ConfigOptionFloat>("flush_multiplier")->value = *value;
+}
+
 void PresetBundle::update_selections(AppConfig &config)
 {
     std::string initial_printer_profile_name    = printers.get_selected_preset_name();
@@ -1859,22 +1893,7 @@ void PresetBundle::update_selections(AppConfig &config)
                                                                     filament_presets.size());
     ApplyFilamentColors(project_config, filamentColors);
     EnsureFilamentVolumeTypesAligned(project_config, filament_presets.size());
-    std::vector<std::string> matrix;
-    if (config.has_printer_setting(initial_printer_profile_name, "flush_volumes_matrix")) {
-        boost::algorithm::split(matrix, config.get_printer_setting(initial_printer_profile_name, "flush_volumes_matrix"), boost::algorithm::is_any_of("|"));
-        auto flush_volumes_matrix = matrix | boost::adaptors::transformed(boost::lexical_cast<double, std::string>);
-        project_config.option<ConfigOptionFloats>("flush_volumes_matrix")->values = std::vector<double>(flush_volumes_matrix.begin(), flush_volumes_matrix.end());
-    }
-    if (config.has_printer_setting(initial_printer_profile_name, "flush_volumes_vector")) {
-        boost::algorithm::split(matrix, config.get_printer_setting(initial_printer_profile_name, "flush_volumes_vector"), boost::algorithm::is_any_of("|"));
-        auto flush_volumes_vector = matrix | boost::adaptors::transformed(boost::lexical_cast<double, std::string>);
-        project_config.option<ConfigOptionFloats>("flush_volumes_vector")->values = std::vector<double>(flush_volumes_vector.begin(), flush_volumes_vector.end());
-    }
-    if (config.has("app", "flush_multiplier")) {
-        std::string str_flush_multiplier = config.get("app", "flush_multiplier");
-        if (!str_flush_multiplier.empty())
-            project_config.option<ConfigOptionFloat>("flush_multiplier")->set(new ConfigOptionFloat(std::stof(str_flush_multiplier)));
-    }
+    load_flush_settings(config, initial_printer_profile_name, project_config);
 
     // Update visibility of presets based on their compatibility with the active printer.
     // Always try to select a compatible print and filament preset to the current printer preset,
@@ -1992,22 +2011,7 @@ void PresetBundle::load_selections(AppConfig &config, const PresetPreferences& p
                                                                     filament_presets.size());
     ApplyFilamentColors(project_config, filamentColors);
     EnsureFilamentVolumeTypesAligned(project_config, filament_presets.size());
-    std::vector<std::string> matrix;
-    if (config.has_printer_setting(initial_printer_profile_name, "flush_volumes_matrix")) {
-        boost::algorithm::split(matrix, config.get_printer_setting(initial_printer_profile_name, "flush_volumes_matrix"), boost::algorithm::is_any_of("|"));
-        auto flush_volumes_matrix = matrix | boost::adaptors::transformed(boost::lexical_cast<double, std::string>);
-        project_config.option<ConfigOptionFloats>("flush_volumes_matrix")->values = std::vector<double>(flush_volumes_matrix.begin(), flush_volumes_matrix.end());
-    }
-    if (config.has_printer_setting(initial_printer_profile_name, "flush_volumes_vector")) {
-        boost::algorithm::split(matrix, config.get_printer_setting(initial_printer_profile_name, "flush_volumes_vector"), boost::algorithm::is_any_of("|"));
-        auto flush_volumes_vector = matrix | boost::adaptors::transformed(boost::lexical_cast<double, std::string>);
-        project_config.option<ConfigOptionFloats>("flush_volumes_vector")->values = std::vector<double>(flush_volumes_vector.begin(), flush_volumes_vector.end());
-    }
-    if (config.has("app", "flush_multiplier")) {
-        std::string str_flush_multiplier = config.get("app", "flush_multiplier");
-        if (!str_flush_multiplier.empty())
-            project_config.option<ConfigOptionFloat>("flush_multiplier")->set(new ConfigOptionFloat(std::stof(str_flush_multiplier)));
-    }
+    load_flush_settings(config, initial_printer_profile_name, project_config);
 
     // Update visibility of presets based on their compatibility with the active printer.
     // Always try to select a compatible print and filament preset to the current printer preset,
@@ -2357,7 +2361,11 @@ bool PresetBundle::check_filament_temp_equation_by_printer_type_and_nozzle_for_m
     std::map<std::string, std::vector<Preset const *>> filament_list = filaments.get_filament_presets();
     std::set<std::string> printer_names       = get_printer_names_by_printer_type_and_nozzle(printer_type, nozzle_diameter_str);
 
-    for (const Preset *preset : filament_list.find(setting_id)->second) {
+    const auto filament_it = filament_list.find(setting_id);
+    if (filament_it == filament_list.end())
+        return is_equation;
+
+    for (const Preset *preset : filament_it->second) {
         if (tag_uid == "0" || (tag_uid.size() == 16 && tag_uid.substr(12, 2) == "01")) continue;
         if (preset && !preset->is_user()) continue;
         ConfigOption *       printer_opt  = const_cast<Preset *>(preset)->config.option("compatible_printers");
@@ -3790,6 +3798,9 @@ void PresetBundle::update_multi_material_filament_presets(size_t to_delete_filam
     if (num_filaments != old_number_of_filaments) {
         // First verify if purging volumes presets for each extruder matches number of extruders
         std::vector<double>& filaments = this->project_config.option<ConfigOptionFloats>("flush_volumes_vector")->values;
+        // Drop the volumes of the deleted filament, so that the ones following it keep their own.
+        if (deleting_filament && filaments.size() >= 2 * (to_delete_filament_id + 1))
+            filaments.erase(filaments.begin() + 2 * to_delete_filament_id, filaments.begin() + 2 * (to_delete_filament_id + 1));
         while (filaments.size() < 2* num_filaments) {
             filaments.push_back(filaments.size()>1 ? filaments[0] : 140.);  // copy the values from the first extruder
             filaments.push_back(filaments.size()>1 ? filaments[1] : 140.);
@@ -3803,8 +3814,10 @@ void PresetBundle::update_multi_material_filament_presets(size_t to_delete_filam
         for (unsigned int i=0;i< num_filaments;++i)
             for (unsigned int j=0;j< num_filaments;++j) {
                 // append the value for this pair from the old matrix (if it's there):
-                if (i < old_number_of_filaments && j < old_number_of_filaments)
-                    new_matrix.push_back(old_matrix[i* old_number_of_filaments + j]);
+                const size_t old_i = deleting_filament && i >= to_delete_filament_id ? i + 1 : i;
+                const size_t old_j = deleting_filament && j >= to_delete_filament_id ? j + 1 : j;
+                if (old_i < old_number_of_filaments && old_j < old_number_of_filaments)
+                    new_matrix.push_back(old_matrix[old_i * old_number_of_filaments + old_j]);
                 else
                     new_matrix.push_back( i == j ? 0. : filaments[2 * i] + filaments[2 * j + 1]); // so it matches new extruder volumes
             }

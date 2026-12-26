@@ -10347,6 +10347,8 @@ void Sidebar::auto_calc_flushing_volumes(const int modify_id)
                                  << ", filament_count=" << multi_colours.size()
                                  << ", matrix_size=" << matrix.size()
                                  << ", expected_size=" << expectedMatrixSize;
+        // Writing the volumes of modify_id below would run past the end.
+        return;
     }
 
     if (modify_id >= 0 && modify_id < multi_colours.size()) {
@@ -10397,9 +10399,8 @@ void Sidebar::auto_calc_flushing_volumes(const int modify_id)
                     }
                     if (is_from_support)
                         flushing_volume = std::max(flushing_volume, Slic3r::g_min_flush_volume_from_support);
-
-                    matrix[m_number_of_extruders * modify_id + to_idx] = flushing_volume;
                 }
+                matrix[m_number_of_extruders * modify_id + to_idx] = flushing_volume;
             }
         }
     }
@@ -23276,21 +23277,17 @@ void Plater::on_filaments_delete(size_t num_filaments, size_t filament_id, int r
     }
 
     // update customize gcode
-    for (auto item = p->model.plates_custom_gcodes.begin(); item != p->model.plates_custom_gcodes.end(); ++item) {
-        auto iter = std::remove_if(item->second.gcodes.begin(), item->second.gcodes.end(), [filament_id](const CustomGCode::Item& gcode_item) {
-            return (gcode_item.type == CustomGCode::Type::ToolChange && gcode_item.extruder == filament_id + 1);
-        });
-        if (replace_filament_id == -1)
-            item->second.gcodes.erase(iter, item->second.gcodes.end());
-        else if (iter != item->second.gcodes.end()) {
-            iter->extruder = replace_filament_id + 1;
-        }
-
-        for (auto& item : item->second.gcodes) {
-            if (item.type == CustomGCode::Type::ToolChange && item.extruder > filament_id)
-                item.extruder--;
-        }
-    }
+    // replace_filament_id is an index into the list after the deletion.
+    const auto new_filament = [&](int old_filament) {
+        const int deleted = int(filament_id) + 1;
+        if (should_remap_states)
+            return size_t(old_filament) < id_remap.size() ? int(id_remap[old_filament]) : 0;
+        if (old_filament == deleted)
+            return replace_filament_id + 1;
+        return old_filament > deleted ? old_filament - 1 : old_filament;
+    };
+    for (auto& [plate_idx, custom_gcode] : p->model.plates_custom_gcodes)
+        CustomGCode::remap_tool_changes(custom_gcode.gcodes, int(num_filaments), new_filament);
 }
 
 

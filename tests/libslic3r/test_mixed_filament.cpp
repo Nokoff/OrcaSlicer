@@ -2846,6 +2846,26 @@ TEST_CASE("Mixed filament merge canonical_pair fallback when stable_id missing",
     CHECK(has_surviving_custom_pair);
 }
 
+TEST_CASE("Deleting a filament keeps the flush volumes of the others", "[PresetBundle][FlushVolumes]")
+{
+    PresetBundle bundle;
+    bundle.filament_presets = {"A", "C"};
+    auto &colours = bundle.project_config.option<ConfigOptionStrings>("filament_colour")->values;
+    auto &vector  = bundle.project_config.option<ConfigOptionFloats>("flush_volumes_vector")->values;
+    auto &matrix  = bundle.project_config.option<ConfigOptionFloats>("flush_volumes_matrix")->values;
+    colours = {"#FF0000", "#0000FF"};
+    vector  = {10., 11., 20., 21., 30., 31.};
+    matrix  = {0., 12., 13.,
+               21., 0., 23.,
+               31., 32., 0.};
+
+    // The middle filament B goes away.
+    bundle.update_multi_material_filament_presets(1, 3);
+
+    CHECK(vector == std::vector<double>{10., 11., 30., 31.});
+    CHECK(matrix == std::vector<double>{0., 13., 31., 0.});
+}
+
 // ============================================================================
 // [MixedFilament][Display]
 // ============================================================================

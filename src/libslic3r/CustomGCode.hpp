@@ -1,6 +1,7 @@
 #ifndef slic3r_CustomGCode_hpp_
 #define slic3r_CustomGCode_hpp_
 
+#include <functional>
 #include <string>
 #include <vector>
 #include <nlohmann/json.hpp>
@@ -124,6 +125,10 @@ extern void check_mode_for_custom_gcode_per_print_z(Info& info);
 // from custom_gcode_per_print_z. The filament count may include mixed virtual
 // filaments in addition to physical ones.
 std::vector<std::pair<double, unsigned int>> custom_tool_changes(const Info& custom_gcode_per_print_z, size_t num_filaments);
+
+// Renumber the filaments of the tool changes after a filament was removed. new_filament maps the old 1-based
+// filament ID to the new one, tool changes to anything outside of <1, num_filaments> are dropped.
+void remap_tool_changes(std::vector<Item>& gcodes, int num_filaments, const std::function<int(int)>& new_filament);
 
 } // namespace CustomGCode
 

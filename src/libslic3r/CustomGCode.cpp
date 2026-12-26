@@ -3,6 +3,8 @@
 #include "GCode.hpp"
 #include "GCodeWriter.hpp"
 
+#include <algorithm>
+
 namespace Slic3r {
 
 namespace CustomGCode {
@@ -70,6 +72,16 @@ std::vector<std::pair<double, unsigned int>> custom_tool_changes(const Info& cus
             custom_tool_changes.emplace_back(custom_gcode.print_z, static_cast<unsigned int>(size_t(custom_gcode.extruder) > num_filaments ? 1 : custom_gcode.extruder));
         }
     return custom_tool_changes;
+}
+
+void remap_tool_changes(std::vector<Item>& gcodes, int num_filaments, const std::function<int(int)>& new_filament)
+{
+    for (Item& item : gcodes)
+        if (item.type == ToolChange)
+            item.extruder = new_filament(item.extruder);
+    gcodes.erase(std::remove_if(gcodes.begin(), gcodes.end(), [num_filaments](const Item& item) {
+        return item.type == ToolChange && (item.extruder < 1 || item.extruder > num_filaments);
+    }), gcodes.end());
 }
 
 } // namespace CustomGCode
