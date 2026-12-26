@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Sending a plate to the printer no longer uploads an older G-code file that had the same name.
+- Deleting a filament keeps the flushing volumes and planned colour changes of the remaining filaments.
+- Automatic flushing volumes into a support filament are now applied.
+- Joining a collaborative painting session can be cancelled at any time, and damaged messages no longer crash the host.
+- Uploads, exports and the device page work with file and user names in any language on Windows.
+- Damaged settings files and unexpected printer answers no longer stop or hang the application.
+
 ## 2.4.2 - 2026-11-23
 
 ### Added
