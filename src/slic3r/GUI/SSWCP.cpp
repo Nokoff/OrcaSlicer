@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cmath>
 #include <iomanip>
+#include <map>
 #include <regex>
 #include <thread>
 #include <string_view>
@@ -28,6 +29,7 @@
 #include <boost/lexical_cast.hpp>
 #include <boost/log/trivial.hpp>
 #include <boost/nowide/convert.hpp>
+#include <boost/nowide/fstream.hpp>
 #include <boost/property_tree/ptree.hpp>
 #include <boost/property_tree/json_parser.hpp>
 #include <boost/asio/ip/host_name.hpp>
@@ -51,7 +53,7 @@
 #include "slic3r/GUI/FilamentGroupDialog.hpp"
 #include "slic3r/GUI/FlowTypeHelper.hpp"
 
-#include "miniz/miniz.h"
+#include "libslic3r/miniz_extension.hpp"
 #include "slic3r/Utils/MQTT.hpp"
 #include "slic3r/Utils/Http.hpp"
 #include "libslic3r/Utils.hpp"
@@ -304,60 +306,6 @@ std::vector<std::string> load_thumbnails(const std::string& file, size_t image_c
     return std::move(res);
 }
 
-// Util
-std::vector<char> create_zip_with_miniz(const std::string& name1, // "c:/xxx/1.gcode"
-                                        const std::string& name2  // ZIP filename"target.gcode"
-)
-{
-    // 1.read origin file content
-    std::ifstream file(name1, std::ios::binary);
-    if (!file.is_open()) {
-        throw std::runtime_error("Failed to open source file: " + name1);
-    }
-
-    std::vector<char> file_content((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-    SSWCP::m_file_size_mutex.lock();
-    SSWCP::m_active_file_size = file_content.size();
-    SSWCP::m_file_size_mutex.unlock();
-
-    // 2. on memory init zip writer
-    mz_zip_archive zip_archive;
-    memset(&zip_archive, 0, sizeof(zip_archive));
-
-    // init zip and write it to heap memory
-    if (!mz_zip_writer_init_heap(&zip_archive, 0, 0)) {
-        throw std::runtime_error("Failed to initialize ZIP writer");
-    }
-
-    // 3. add file content to zip
-    if (!mz_zip_writer_add_mem(&zip_archive,
-                               name2.c_str(),         // ZIP filename
-                               file_content.data(),   // file content point
-                               file_content.size(),   // file content size
-                               MZ_DEFAULT_COMPRESSION // zip level
-                               )) {
-        mz_zip_writer_end(&zip_archive);
-        throw std::runtime_error("Failed to add file to ZIP");
-    }
-
-    // 4. finish save data to zip and get memory data
-    void*  zip_data = nullptr;
-    size_t zip_size = 0;
-    if (!mz_zip_writer_finalize_heap_archive(&zip_archive, &zip_data, &zip_size)) {
-        mz_zip_writer_end(&zip_archive);
-        throw std::runtime_error("Failed to finalize ZIP archive");
-    }
-
-    // copy zip data to vector
-    std::vector<char> zip_stream(static_cast<char*>(zip_data), static_cast<char*>(zip_data) + zip_size);
-
-    // 5.clear resource
-    mz_zip_writer_end(&zip_archive);
-    mz_free(zip_data);
-
-    return zip_stream;
-}
-
 static const std::string base64_chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
                                         "abcdefghijklmnopqrstuvwxyz"
                                         "0123456789+/";
@@ -411,20 +359,6 @@ std::string generate_zip_path(const std::string& oriname, const std::string& tar
     return zip_path.string();
 }
 
-// check if reading file content
-bool read_existing_zip(const std::string& zip_path, std::vector<char>& out_data)
-{
-    if (!fs::exists(zip_path)) {
-        return false;
-    }
-    std::ifstream file(zip_path, std::ios::binary);
-    if (!file.is_open()) {
-        throw std::runtime_error("Failed to open existing ZIP file: " + zip_path);
-    }
-    out_data.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
-    return true;
-}
-
 // Build a download URL served by the local HTTP server, bypassing the 512MB postMessage limit.
 // The file path is URL-safe base64-encoded to avoid issues with special characters (# \ : etc.).
 std::string make_wcp_download_url(const std::string& file_path)
@@ -444,7 +378,7 @@ std::string make_wcp_download_url(const std::string& file_path)
 // Compute SHA-256 digest → standard Base64, matching Flutter's base64Encode(sha256.convert(bytes).bytes)
 static std::string calc_sha256_base64(const std::string& file_path)
 {
-    std::ifstream ifs(file_path, std::ios::binary);
+    boost::nowide::ifstream ifs(file_path, std::ios::binary);
     if (!ifs.is_open()) {
         return "";
     }
@@ -464,33 +398,50 @@ static std::string calc_sha256_base64(const std::string& file_path)
     return base64_encode((const char*) digest, SHA256_DIGEST_LENGTH);
 }
 
-json get_or_create_zip_json(const std::string& name1,   // origin file "1.gcode"
-                            const std::string& name2,   // target file name "target.gcode"
-                            const std::string& zip_path // output filename "output.zip"
-)
+// Zips source_path into zip_path, unless that archive already holds the current content of source_path.
+// The name alone does not tell: the archive is named after the uploaded file and written next to the G-code
+// of all plates, so slicing again or sending another plate under the same name has to replace it.
+// May throw. Safe to call from several threads.
+static void ensure_zip_is_current(const std::string& source_path, const std::string& entry_name, const std::string& zip_path)
 {
-    std::vector<char> zip_stream;
+    struct Source
+    {
+        std::string      path;
+        boost::uintmax_t size;
+        std::time_t      modified;
+        bool operator==(const Source& rhs) const { return path == rhs.path && size == rhs.size && modified == rhs.modified; }
+    };
+    static std::mutex                    s_mutex;
+    static std::map<std::string, Source> s_zipped; // by zip path
 
-    // 1. check the same ZIP exist
-    if (read_existing_zip(zip_path, zip_stream)) {
-        std::cout << "Reusing existing ZIP file: " << zip_path << std::endl;
-    } else {
-        // 2. not exist, creating target file
-        std::cout << "Creating new ZIP file: " << zip_path << std::endl;
-        zip_stream = create_zip_with_miniz(name1, name2);
+    std::lock_guard<std::mutex> lock(s_mutex);
+    const Source source{source_path, fs::file_size(source_path), fs::last_write_time(source_path)};
+    const auto   it = s_zipped.find(zip_path);
+    // last_write_time() has a resolution of a second: do not trust a file that has just been written.
+    if (it != s_zipped.end() && it->second == source && fs::exists(zip_path) &&
+        fs::last_write_time(zip_path) > source.modified + 1)
+        return;
+    s_zipped.erase(zip_path);
+    zip_single_file(source_path, entry_name, zip_path);
+    s_zipped.emplace(zip_path, source);
+}
 
-        // write data to zip
-        std::ofstream out_file(zip_path, std::ios::binary);
-        out_file.write(zip_stream.data(), zip_stream.size());
-        if (!out_file.good()) {
-            throw std::runtime_error("Failed to write ZIP to: " + zip_path);
-        }
+// Runs task, reporting an exception as a failure of the request. An exception leaving a thread would
+// terminate the application, and files may vanish or the disk may run full at any time.
+template<class Task> static void run_request_task(const std::weak_ptr<SSWCP_Instance>& instance, Task&& task)
+{
+    std::string error;
+    try {
+        task();
+        return;
+    } catch (const std::exception& e) {
+        error = e.what();
     }
-
-    json j;
-    j["zip_data"] = zip_stream;
-    j["zip_name"] = name2 + ".zip";
-    return j;
+    BOOST_LOG_TRIVIAL(error) << "SSWCP request failed: " << error;
+    wxGetApp().CallAfter([instance, error]() {
+        if (auto self = instance.lock())
+            self->handle_general_fail(-1, wxString::FromUTF8(error));
+    });
 }
 
 bool SSWCP_Instance::m_first_connected = true;
@@ -836,23 +787,21 @@ void SSWCP_Instance::sw_GetActiveFile()
         if (m_work_thread.joinable())
             m_work_thread.join();
 
-        m_work_thread          = std::thread([file_path, file_name, weak_self]() {
+        m_work_thread = std::thread([file_path, file_name, weak_self]() { run_request_task(weak_self, [&]() {
             auto        self       = weak_self.lock();
             if (!self)
                 return;
             std::string zipname    = generate_zip_path(file_path, file_name);
-            json        res        = get_or_create_zip_json(file_path, file_name, zipname);
+            ensure_zip_is_current(file_path, file_name, zipname);
             size_t      name_index = file_name.find_last_of(".");
             size_t      path_index = file_path.find_last_of(".");
             if (!(name_index == std::string::npos || path_index == std::string::npos)) {
                 self->m_res_data["file_name"] = file_name.substr(0, name_index) + ".zip";
-                self->m_res_data["file_path"] = wxString(zipname).ToUTF8();
-                SSWCP::m_file_size_mutex.lock();
-                self->m_res_data["origin_size"] = SSWCP::m_active_file_size;
-                std::string url_zip_path = std::string(wxString(zipname).ToUTF8());
+                self->m_res_data["file_path"] = zipname;
+                self->m_res_data["origin_size"] = boost::filesystem::file_size(file_path);
+                std::string url_zip_path = zipname;
                 std::replace(url_zip_path.begin(), url_zip_path.end(), '\\', '/');
                 self->m_res_data["url"] = wxGetApp().gateway_localfile_url(url_zip_path);
-                SSWCP::m_file_size_mutex.unlock();
 
                 // checksum: SHA-256 digest as standard Base64, for Flutter-side integrity verification
                 self->m_res_data["checksum"] = calc_sha256_base64(file_path);
@@ -871,14 +820,20 @@ void SSWCP_Instance::sw_GetActiveFile()
                 });
                 return;
             }
-        });
+        }); });
 
     } else {
         m_res_data["file_name"] = file_name;
         std::string url_path = file_path;
         std::replace(url_path.begin(), url_path.end(), '\\', '/');
         m_res_data["file_path"] = file_path;
-        m_res_data["origin_size"] = boost::filesystem::file_size(file_path);
+        boost::system::error_code size_error;
+        const boost::uintmax_t    origin_size = boost::filesystem::file_size(file_path, size_error);
+        if (size_error) {
+            handle_general_fail(-1, wxString::FromUTF8(size_error.message()));
+            return;
+        }
+        m_res_data["origin_size"] = origin_size;
 
         // checksum: SHA-256 digest as standard Base64, for Flutter-side integrity verification
         m_res_data["checksum"] = calc_sha256_base64(file_path);
@@ -975,14 +930,14 @@ void SSWCP_Instance::sw_GetFileStream() {
                 m_work_thread.join();
             }
 
-            m_work_thread = std::thread([file_path, file_name, weak_self]() {
+            m_work_thread = std::thread([file_path, file_name, weak_self]() { run_request_task(weak_self, [&]() {
                 auto self = weak_self.lock();
                 if (!self) {
                     return;
                 }
 
                 std::string zipname = generate_zip_path(file_path, file_name);
-                get_or_create_zip_json(file_path, file_name, zipname);
+                ensure_zip_is_current(file_path, file_name, zipname);
 
                 size_t name_index = file_name.find_last_of(".");
                 size_t path_index = file_path.find_last_of(".");
@@ -1016,7 +971,7 @@ void SSWCP_Instance::sw_GetFileStream() {
                     self->send_to_js();
                     self->finish_job();
                 });
-            });
+            }); });
         } else {
             std::string download_url = make_wcp_download_url(file_path);
             std::weak_ptr<SSWCP_Instance> weak_self = shared_from_this();
@@ -1024,7 +979,7 @@ void SSWCP_Instance::sw_GetFileStream() {
                 m_work_thread.join();
             }
 
-            m_work_thread = std::thread([file_path, file_name, download_url, weak_self]() {
+            m_work_thread = std::thread([file_path, file_name, download_url, weak_self]() { run_request_task(weak_self, [&]() {
                 auto self = weak_self.lock();
                 if (!self) {
                     return;
@@ -1049,7 +1004,7 @@ void SSWCP_Instance::sw_GetFileStream() {
                     self->send_to_js();
                     self->finish_job();
                 });
-            });
+            }); });
         }
     }
     catch (std::exception& e) {
@@ -2256,23 +2211,27 @@ void SSWCP_MachineOption_Instance::sw_GetPrintZip()
         if (m_work_thread.joinable())
             m_work_thread.join();
 
-        m_work_thread       = std::thread([oriname, targetname, weak_self]() {
+        m_work_thread       = std::thread([oriname, targetname, weak_self]() { run_request_task(weak_self, [&]() {
             auto self = weak_self.lock();
             if (self) {
                 std::string zipname = generate_zip_path(oriname, targetname);
-                json        res     = get_or_create_zip_json(oriname, targetname, zipname);
-                wxGetApp().CallAfter([weak_self, res]() {
+                ensure_zip_is_current(oriname, targetname, zipname);
+                boost::nowide::ifstream file(zipname, std::ios::binary);
+                if (!file)
+                    throw Slic3r::FileIOError("Failed to open " + zipname);
+                json content = std::vector<char>{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+                wxGetApp().CallAfter([weak_self, targetname, content = std::move(content)]() {
                     auto self = weak_self.lock();
                     if (self) {
-                        self->m_res_data["name"]    = res["zip_name"];
-                        self->m_res_data["content"] = res["zip_data"];
+                        self->m_res_data["name"]    = targetname + ".zip";
+                        self->m_res_data["content"] = content;
 
                         self->send_to_js();
                         self->finish_job();
                     }
                 });
             }
-        });
+        }); });
 
     }
     catch (std::exception& e) {
@@ -3845,7 +3804,7 @@ void SSWCP_MachineConnect_Instance::sw_test_connect() {
         if (m_param_data.count("ip")) {
             std::string protocol = "moonraker";
 
-            if (m_param_data.count("protcol")) {
+            if (m_param_data.count("protocol")) {
                 protocol = m_param_data["protocol"].get<std::string>();
             }
 
@@ -3862,7 +3821,7 @@ void SSWCP_MachineConnect_Instance::sw_test_connect() {
             // todo : add cin-type
             //            
             p_config->option<ConfigOptionEnum<PrintHostType>>("host_type")->value = type;            
-            p_config->set("print_host", ip + (port == -1 ? "" : std::to_string(port)));
+            p_config->set("print_host", ip + (port == -1 ? "" : ":" + std::to_string(port)));
             std::shared_ptr<PrintHost> host(PrintHost::get_print_host(&wxGetApp().preset_bundle->printers.get_edited_preset().config));
 
             if (!host) {                
@@ -3870,7 +3829,8 @@ void SSWCP_MachineConnect_Instance::sw_test_connect() {
             } else {
                 if (m_work_thread.joinable())
                     m_work_thread.join();
-                m_work_thread = std::thread([this, host] {
+                // Keep the instance alive: the test may outlast its registration.
+                m_work_thread = std::thread([this, self = shared_from_this(), host] {
                     wxString msg;
                     bool        res = host->test(msg);
                     if (res) {
@@ -5552,11 +5512,9 @@ constexpr std::chrono::milliseconds SSWCP::DEFAULT_INSTANCE_TIMEOUT;
 
 std::string SSWCP::m_active_gcode_filename = "";
 std::string SSWCP::m_display_gcode_filename = "";
-long long   SSWCP::m_active_file_size       = 0;
 
 std::unordered_map<std::string, std::shared_ptr<SSWCP_UserLogin_Instance::SubscribeInfo>>
     SSWCP_UserLogin_Instance::m_subscribe_map;
-std::mutex SSWCP::m_file_size_mutex;
 
 std::unordered_map<std::string, int> SSWCP::m_tab_map = {
     {"Home", MainFrame::TabPosition::tpHome},

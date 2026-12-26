@@ -1,11 +1,12 @@
 #include <exception>
+#include <memory>
 
 #include "miniz_extension.hpp"
 
-#if defined(_MSC_VER) || defined(__MINGW64__)
-#include "boost/nowide/cstdio.hpp"
-#endif
+#include <boost/filesystem.hpp>
+#include <boost/nowide/cstdio.hpp>
 
+#include "Exception.hpp"
 #include "I18N.hpp"
 
 //! macro used to mark string used at localization,
@@ -75,6 +76,38 @@ bool open_zip_writer(mz_zip_archive *zip, const std::string &fname)
 
 bool close_zip_reader(mz_zip_archive *zip) { return close_zip(zip, true); }
 bool close_zip_writer(mz_zip_archive *zip) { return close_zip(zip, false); }
+
+void zip_single_file(const std::string &source_path, const std::string &entry_name, const std::string &zip_path)
+{
+    struct FileCloser { void operator()(FILE *f) const { if (f) fclose(f); } };
+
+    boost::system::error_code ec;
+    const boost::uintmax_t    size = boost::filesystem::file_size(source_path, ec);
+    std::unique_ptr<FILE, FileCloser> source(ec ? nullptr : boost::nowide::fopen(source_path.c_str(), "rb"));
+    if (!source)
+        throw Slic3r::FileIOError("Failed to open " + source_path);
+
+    const std::string tmp_path = zip_path + ".tmp";
+    mz_zip_archive    archive;
+    mz_zip_zero_struct(&archive);
+    if (!open_zip_writer(&archive, tmp_path))
+        throw Slic3r::FileIOError("Failed to create " + tmp_path);
+
+    const bool written = mz_zip_writer_add_cfile(&archive, entry_name.c_str(), source.get(), size, nullptr, nullptr, 0,
+                                                 mz_uint(MZ_DEFAULT_LEVEL), nullptr, 0, nullptr, 0) &&
+                         mz_zip_writer_finalize_archive(&archive);
+    const std::string error = MZ_Archive::get_errorstr(mz_zip_get_last_error(&archive));
+    if (!close_zip_writer(&archive) || !written) {
+        boost::filesystem::remove(tmp_path, ec);
+        throw Slic3r::FileIOError("Failed to write " + zip_path + ": " + error);
+    }
+    boost::filesystem::rename(tmp_path, zip_path, ec);
+    if (ec) {
+        const std::string message = ec.message();
+        boost::filesystem::remove(tmp_path, ec);
+        throw Slic3r::FileIOError("Failed to write " + zip_path + ": " + message);
+    }
+}
 
 MZ_Archive::MZ_Archive()
 {

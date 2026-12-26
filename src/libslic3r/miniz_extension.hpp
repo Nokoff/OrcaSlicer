@@ -11,6 +11,11 @@ bool open_zip_writer(mz_zip_archive *zip, const std::string &fname_utf8);
 bool close_zip_reader(mz_zip_archive *zip);
 bool close_zip_writer(mz_zip_archive *zip);
 
+// Writes a new zip archive holding just source_path, stored under entry_name. All paths are UTF-8.
+// The data is streamed, so files larger than the memory are fine. An existing archive is only
+// replaced once the new one is complete. Throws Slic3r::FileIOError on failure.
+void zip_single_file(const std::string &source_path, const std::string &entry_name, const std::string &zip_path);
+
 class MZ_Archive {
 public:
     mz_zip_archive arch;
