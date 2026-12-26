@@ -17,6 +17,7 @@
 #include "Jobs/PlaterWorker.hpp"
 
 
+#include <boost/nowide/fstream.hpp>
 #include <wx/progdlg.h>
 #include <wx/clipbrd.h>
 #include <wx/dcgraph.h>
@@ -2885,7 +2886,7 @@ bool SelectMachineDialog::is_show_timelapse()
     fs::path   gcode_path = plate->get_tmp_gcode_path();
 
     std::string   line;
-    std::ifstream gcode_file;
+    boost::nowide::ifstream gcode_file;
     gcode_file.open(gcode_path.string());
     if (gcode_file.fail()) {
     } else {

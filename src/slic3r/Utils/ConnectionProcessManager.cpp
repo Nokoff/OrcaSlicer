@@ -292,7 +292,7 @@ std::optional<std::uint64_t> ConnectionProcessManager::owner_pid_from_lock(const
     if (file_size_error || file_size > maximum_lock_file_size)
         return std::nullopt;
 
-    std::ifstream lock_file{lock_path.string(), std::ios::binary};
+    std::ifstream lock_file{lock_path.c_str(), std::ios::binary}; // wide on Windows
     if (!lock_file)
         return std::nullopt;
 

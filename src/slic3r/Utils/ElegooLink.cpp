@@ -1,5 +1,6 @@
 #include "ElegooLink.hpp"
 
+#include <boost/nowide/fstream.hpp>
 #include <algorithm>
 #include <sstream>
 #include <exception>
@@ -494,7 +495,7 @@ namespace Slic3r {
         std::string source_path        = upload_data.source_path.string();
 
         // calc file size
-        std::ifstream   file(source_path, std::ios::binary | std::ios::ate);
+        boost::nowide::ifstream file(source_path, std::ios::binary | std::ios::ate);
         std::streamsize size = file.tellg();
         file.close();
         const std::string fileSize = std::to_string(size);

@@ -37,6 +37,7 @@
 #include <sstream> // save for svg
 #include <array>
 #include <fstream>
+#include <boost/nowide/fstream.hpp>
 
 using namespace Slic3r;
 using namespace Slic3r::Emboss;
@@ -1568,10 +1569,10 @@ void GLGizmoSVG::draw_filename(){
             if (dlg.ShowModal() == wxID_OK ){
                 last_used_directory = dlg.GetDirectory();
                 wxString out_path = dlg.GetPath();
-                std::string path{out_path.c_str()};
+                std::string path = into_u8(out_path);
                 //Slic3r::save(*m_volume_shape.svg_file.image, path);
 
-                std::ofstream stream(path);
+                boost::nowide::ofstream stream(path, std::ios::binary);
                 if (stream.is_open()){
                     stream << *svg.file_data;
 
@@ -1601,7 +1602,7 @@ void GLGizmoSVG::draw_filename(){
         //    wxFileDialog dlg(nullptr, dlg_title, dlg_dir, dlg_file, wildcard, wxFD_SAVE | wxFD_OVERWRITE_PROMPT);
         //    if (dlg.ShowModal() == wxID_OK ){
         //        wxString out_path = dlg.GetPath();        
-        //        std::string path{out_path.c_str()};
+        //        std::string path = into_u8(out_path);
         //        Slic3r::save(*m_volume_shape.svg_file.image, path);
         //    }
         //} else if (ImGui::IsItemHovered()) {

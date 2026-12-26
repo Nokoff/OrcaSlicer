@@ -2,6 +2,7 @@
 #include <boost/log/trivial.hpp>
 #include <boost/algorithm/string.hpp>
 #include <boost/filesystem.hpp>
+#include <boost/nowide/fstream.hpp>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
@@ -40,14 +41,13 @@ static const char* k_http_day_names[]   = {"Sun", "Mon", "Tue", "Wed", "Thu", "F
 // Resolve the on-disk path used to serve a file, mirroring the open logic below.
 boost::filesystem::path resolve_response_file_path(const std::string& file_path, bool native_path)
 {
-    if (native_path)
-        return boost::filesystem::path(file_path);
+    const boost::filesystem::path path(file_path);
+    boost::system::error_code     ec;
+    if (native_path || boost::filesystem::exists(path, ec))
+        return path;
 
-    const std::string system_file_path = utf8_to_filesystem_encoding(file_path);
-    boost::filesystem::path p(system_file_path);
-    if (boost::filesystem::exists(p))
-        return p;
-    return boost::filesystem::path(file_path);
+    const boost::filesystem::path system_path(utf8_to_filesystem_encoding(file_path));
+    return boost::filesystem::exists(system_path, ec) ? system_path : path;
 }
 
 std::time_t get_file_last_write_time(const std::string& file_path, bool native_path)
@@ -1082,16 +1082,9 @@ void HttpServer::ResponseNotFound::write_response(std::stringstream& ssOut)
 
 void HttpServer::ResponseFile::write_response(std::stringstream& ssOut)
 {
-    std::ifstream file;
-    if (m_native_path) {
-        file.open(file_path, std::ios::binary);
-    } else {
-        std::string system_file_path = utf8_to_filesystem_encoding(file_path);
-        file.open(system_file_path, std::ios::binary);
-        if (!file) {
-            file.open(file_path, std::ios::binary);
-        }
-    }
+    // boost::filesystem paths are UTF-8 on all systems, see boost::nowide::nowide_filesystem() in Snapmaker_Orca.cpp.
+    // std::ifstream takes the ANSI code page on Windows, which cannot open every file name.
+    boost::nowide::ifstream file(resolve_response_file_path(file_path, m_native_path).string(), std::ios::binary);
     if (!file) {
         ResponseNotFound notFoundResponse;
         notFoundResponse.set_origin(m_origin);

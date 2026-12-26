@@ -1,5 +1,6 @@
 #include "Http.hpp"
 
+#include <boost/nowide/fstream.hpp>
 #include <cstdlib>
 #include <functional>
 #include <thread>
@@ -392,7 +393,7 @@ void Http::priv::mime_form_add_file(const char* name, const char* path)
 //FIXME may throw! Is the caller aware of it?
 void Http::priv::set_post_body(const fs::path &path)
 {
-	std::ifstream file(path.string());
+	boost::nowide::ifstream file(path.string(), std::ios::binary);
 	std::string file_content { std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>() };
 	postfields = std::move(file_content);
 }

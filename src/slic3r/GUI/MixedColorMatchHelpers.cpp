@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cctype>
 #include <fstream>
+#include <boost/nowide/fstream.hpp>
 #include <set>
 #include <queue>
 #include <sstream>
@@ -1181,7 +1182,7 @@ static void load_filament_compatibility()
                                                     / "filament_compatibility.json").make_preferred();
         const std::string path = (boost::filesystem::exists(user_path) ? user_path : rsrc_path).string();
 
-        std::ifstream ifs(path);
+        boost::nowide::ifstream ifs(path);
         if (!ifs.is_open()) {
             BOOST_LOG_TRIVIAL(error) << "Failed to open filament compatibility config: " << path;
             return;
