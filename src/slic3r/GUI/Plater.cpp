@@ -2009,14 +2009,13 @@ private:
     {
         const std::vector<std::string> physical_colors       = m_physical_colors;
         const int                      min_component_percent = m_min_component_percent;
-        wxWeakRef<wxWindow>            weak_self(this);
-        std::thread([weak_self, physical_colors, requested_target, request_token, min_component_percent]() {
+        // Not a wxWeakRef: copying one on the worker races with the UI thread.
+        std::thread([this, alive = std::weak_ptr<int>(m_alive), physical_colors, requested_target, request_token, min_component_percent]() {
             MixedColorMatchRecipeResult recipe = build_best_color_match_recipe(physical_colors, requested_target, min_component_percent);
-            wxGetApp().CallAfter([weak_self, requested_target, recipe = std::move(recipe), request_token]() mutable {
-                if (!weak_self)
+            wxGetApp().CallAfter([this, alive, requested_target, recipe = std::move(recipe), request_token]() mutable {
+                if (alive.expired())
                     return;
-                auto* self = static_cast<MixedFilamentColorMatchDialog*>(weak_self.get());
-                self->handle_recipe_result(request_token, requested_target, std::move(recipe));
+                handle_recipe_result(request_token, requested_target, std::move(recipe));
             });
         }).detach();
     }
@@ -2158,6 +2157,7 @@ private:
     wxTimer                                  m_loading_timer;
     wxString                                 m_loading_message;
     size_t                                   m_recipe_request_token{0};
+    std::shared_ptr<int>                     m_alive{std::make_shared<int>(0)}; // expires with the dialog
     int                                      m_min_component_percent{15};
     bool                                     m_has_recipe_result{false};
     bool                                     m_recipe_loading{false};

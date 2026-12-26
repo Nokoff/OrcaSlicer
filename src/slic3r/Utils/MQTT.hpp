@@ -155,7 +155,6 @@ private:
     std::function<void()> connection_failure_callback_;
 
     std::atomic<bool> is_reconnecting{false};
-    std::atomic<int> pending_reconnect_checks{0};
     std::atomic<bool> ever_connected_;
     // Set as the very first step of ~MqttClient. Paho callbacks (esp.
     // connection_lost) check it before touching any other member.

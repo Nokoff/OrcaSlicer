@@ -113,6 +113,9 @@ MqttClient::MqttClient(const std::string& server_address,
         boost::filesystem::path key_path = temp_dir / ("key_" + client_id + std::to_string(int64_t(this)) + ".pem");
         if (!key_content.empty()) {
             boost::filesystem::ofstream key_file(key_path);
+            // The temp folder may be readable by other users of the computer.
+            boost::system::error_code perm_ec;
+            boost::filesystem::permissions(key_path, boost::filesystem::owner_read | boost::filesystem::owner_write, perm_ec);
             key_file << key_content;
             key_file.close();
             if (!key_file) {
@@ -473,7 +476,6 @@ void MqttClient::connection_lost(const std::string& cause)
 
     is_reconnecting.store(true, std::memory_order_release);
     const auto generation = reconnect_generation_.fetch_add(1, std::memory_order_acq_rel) + 1;
-    pending_reconnect_checks.fetch_add(1, std::memory_order_release);
     std::thread([weak_self, generation]() {
         std::this_thread::sleep_for(std::chrono::seconds(20));
         if (auto self = weak_self.lock()) {
@@ -493,7 +495,6 @@ void MqttClient::connection_lost(const std::string& cause)
                     failure_cb();
                 self->is_reconnecting.store(false, std::memory_order_release);
             }
-            self->pending_reconnect_checks.fetch_sub(1, std::memory_order_acq_rel);
         }
     }).detach();
 }
@@ -647,18 +648,8 @@ MqttClient::~MqttClient()
     connected_.store(false, std::memory_order_release);
     is_reconnecting.store(false, std::memory_order_release);
 
-    // 2. Wait briefly for the detached reconnect-check threads to finish so
-    //    they do not call Disconnect() on a client being destroyed.
-    int timeout_count = 0;
-    const int max_timeout = 20; // max 2s (20 * 100ms)
-    while (pending_reconnect_checks.load(std::memory_order_acquire) > 0 && timeout_count < max_timeout) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        timeout_count++;
-    }
-
-    if (timeout_count >= max_timeout) {
-        BOOST_LOG_TRIVIAL(warning) << "[MQTT_INFO] timeout waiting for reconnect checks, forcing destruction";
-    }
+    // 2. No need to wait for the detached reconnect-check threads: they only touch
+    //    the client while holding a shared_ptr, and there is none left by now.
 
     // 3. Disconnect: clears shouldBeConnected in the C lib, stopping the
     //    auto-reconnect cycle before the client is destroyed.
@@ -684,15 +675,10 @@ MqttClient::~MqttClient()
 
 void MqttClient::cleanup_temp_files()
 {
-    {
-        if (!temp_ca_path_.empty() && boost::filesystem::exists(temp_ca_path_)) {
-            boost::filesystem::remove(temp_ca_path_);
-        }
-        if (!temp_cert_path_.empty() && boost::filesystem::exists(temp_cert_path_)) {
-            boost::filesystem::remove(temp_cert_path_);
-        }
-        if (!temp_key_path_.empty() && boost::filesystem::exists(temp_key_path_)) {
-            boost::filesystem::remove(temp_key_path_);
-        }
+    // Must not throw, this is called from the destructor.
+    for (const boost::filesystem::path& path : {temp_ca_path_, temp_cert_path_, temp_key_path_}) {
+        boost::system::error_code ec;
+        if (!path.empty())
+            boost::filesystem::remove(path, ec);
     }
 }

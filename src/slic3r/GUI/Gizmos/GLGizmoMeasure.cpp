@@ -2560,7 +2560,8 @@ void GLGizmoMeasure::set_to_reverse_rotation(bool same_model_object, int feature
         auto  new_pt = Measure::get_one_point_in_plane(plane_center, plane_normal);
         Vec3d axis   = (new_pt - plane_center).normalized();
         if (axis.norm() < 0.1) {
-            throw;
+            BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << ": the plane has no valid normal";
+            return;
         }
         if (same_model_object == false) {
             Geometry::Transformation inMat(v->get_instance_transformation());

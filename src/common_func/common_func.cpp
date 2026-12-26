@@ -32,6 +32,19 @@ static std::string get_linux_config_dir()
 }
 #endif
 
+// The files may be damaged, for example by a power cut. That is handled elsewhere;
+// here it must not throw, as this is called while the application starts.
+static bool read_json_object(std::istream& input, nlohmann::json& out)
+{
+    try {
+        // Not parse(): a checksum line may follow the JSON.
+        input >> out;
+    } catch (const std::exception&) {
+        return false;
+    }
+    return out.is_object();
+}
+
 namespace common
 {
     std::string get_pc_name()
@@ -118,7 +131,8 @@ namespace common
             return "";
         }
         nlohmann::json json_data;
-        json_file >> json_data;
+        if (!read_json_object(json_file, json_data))
+            return "";
         std::string str_version      = json_data.value("version", "");
 
         return str_version;
@@ -161,7 +175,8 @@ namespace common
         }
 
         nlohmann::json json_data;
-        json_file >> json_data;
+        if (!read_json_object(json_file, json_data))
+            return "";
 
         auto dataObj    = json_data.value("app", nlohmann::json::object());
         localArea = dataObj.value("region", "");
@@ -205,7 +220,8 @@ namespace common
         }
 
         nlohmann::json json_data;
-        json_file >> json_data;
+        if (!read_json_object(json_file, json_data))
+            return "";
 
        auto dataObj  = json_data.value("app", nlohmann::json::object());
        localLanguage = dataObj.value("language", "");

@@ -56,6 +56,7 @@
 #include "../Utils/MacDarkMode.hpp"
 
 #include <fstream>
+#include <boost/nowide/fstream.hpp>
 #include <string_view>
 #include <iomanip>
 #include <sstream>
@@ -1404,8 +1405,10 @@ void MainFrame::refresh_project_tabs()
     if (m_project_tabs->Show(m_projects.size() > 1 || (active == wxNOT_FOUND && !m_projects.empty()))) {
         m_tabpanel->GetBtnsListCtrl()->InvalidateBestSize();
         m_tabpanel->SendSizeEvent();
+        // Only when the row of tabs appeared or went away: this runs on every snapshot,
+        // and laying out the whole window each time makes painting and editing stutter.
+        Layout();
     }
-    Layout();
 }
 
 void MainFrame::remember_project(const wxString &filename)
@@ -4563,7 +4566,7 @@ void MainFrame::export_logs()
 
         for (const auto& log_file : log_files) {
             // Read file content
-            std::ifstream file(log_file.source_path.string(), std::ios::binary);
+            boost::nowide::ifstream file(log_file.source_path.string(), std::ios::binary);
             if (!file.is_open()) {
                 BOOST_LOG_TRIVIAL(warning) << "Failed to open log file: " << log_file.source_path.string();
                 continue;

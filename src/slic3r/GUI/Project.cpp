@@ -101,7 +101,14 @@ void ProjectPanel::onWebNavigating(wxWebViewEvent& evt)
 
 void ProjectPanel::on_reload(wxCommandEvent& evt)
 {
-    boost::thread reload = boost::thread([this] {
+    // The model may only be read here on the UI thread, the worker gets copies of the texts.
+    const Model &model = wxGetApp().plater()->model();
+    const auto model_info   = model.model_info ? std::make_shared<ModelInfo>(*model.model_info) : nullptr;
+    const auto design_info  = model.design_info ? std::make_shared<ModelDesignInfo>(*model.design_info) : nullptr;
+    const auto profile_info = model.profile_info ? std::make_shared<ModelProfileInfo>(*model.profile_info) : nullptr;
+    const std::string file_path = encode_path(wxGetApp().plater()->model().get_auxiliary_file_temp_path().c_str());
+
+    boost::thread reload = boost::thread([this, model_info, design_info, profile_info, file_path] {
         std::string update_type;
         std::string license;
         std::string model_name;
@@ -115,9 +122,6 @@ void ProjectPanel::on_reload(wxCommandEvent& evt)
 
         std::map<std::string, std::vector<json>> files;
 
-        Model model = wxGetApp().plater()->model();
-
-        auto model_info = model.model_info;
         if (model_info != nullptr) {
             license     = model_info->license;
             model_name  = model_info->model_name;
@@ -142,18 +146,17 @@ void ProjectPanel::on_reload(wxCommandEvent& evt)
             }
         }
 
-        if (model_author.empty() && model.design_info != nullptr)
-            model_author = model.design_info->Designer;
+        if (model_author.empty() && design_info != nullptr)
+            model_author = design_info->Designer;
 
-        if (model.profile_info != nullptr) {
-            p_name = model.profile_info->ProfileTile;
-            p_description = model.profile_info->ProfileDescription;
-            p_cover_file = model.profile_info->ProfileCover;
-            p_author = model.profile_info->ProfileUserName;
+        if (profile_info != nullptr) {
+            p_name = profile_info->ProfileTile;
+            p_description = profile_info->ProfileDescription;
+            p_cover_file = profile_info->ProfileCover;
+            p_author = profile_info->ProfileUserName;
         }
 
         // file info
-        std::string file_path = encode_path(wxGetApp().plater()->model().get_auxiliary_file_temp_path().c_str());
         if (!file_path.empty()) {
             files = Reload(file_path);
             wxGetApp().CallAfter([this, file_path, files] { m_auxiliary->Reload(file_path, files); });
@@ -290,7 +293,6 @@ void ProjectPanel::show_info_editor(bool show)
 
 void ProjectPanel::update_model_data()
 {
-    Model model = wxGetApp().plater()->model();
     show_info_editor(false);
     clear_model_info();
 

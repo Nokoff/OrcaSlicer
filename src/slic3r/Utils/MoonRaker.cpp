@@ -1035,9 +1035,10 @@ bool Moonraker_Mqtt::ask_for_tls_info(const nlohmann::json& cn_params)
         client->Disconnect(dc_msg);
     }
 
-    m_sn_mtx.lock();
-    m_sn = "";
-    m_sn_mtx.unlock();
+    {
+        std::lock_guard<std::mutex> lock(m_sn_mtx);
+        m_sn = "";
+    }
 
     std::string connection_msg = "";
     bool is_connect = client->Connect(connection_msg);
@@ -1092,9 +1093,10 @@ bool Moonraker_Mqtt::ask_for_tls_info(const nlohmann::json& cn_params)
             }
 
             // sn
-            m_sn_mtx.lock();
-            m_sn = result["sn"].get<std::string>();
-            m_sn_mtx.unlock();
+            {
+                std::lock_guard<std::mutex> lock(m_sn_mtx);
+                m_sn = result["sn"].get<std::string>();
+            }
 
             
             m_client_id = result["clientid"].get<std::string>();
@@ -1165,9 +1167,10 @@ bool Moonraker_Mqtt::connect(wxString& msg, const nlohmann::json& params) {
         m_port = params["port"].get<int>();
         m_client_id = params["clientId"].get<std::string>();
 
-        m_sn_mtx.lock();
-        m_sn = params["sn"].get<std::string>();
-        m_sn_mtx.unlock();
+        {
+            std::lock_guard<std::mutex> lock(m_sn_mtx);
+            m_sn = params["sn"].get<std::string>();
+        }
         BOOST_LOG_TRIVIAL(info) << "[Moonraker_Mqtt] setting SN: " << m_sn;
         wcp_loger.add_log("setting SN: " + m_sn, false, "", "Moonraker_Mqtt", "info");
 
@@ -1308,9 +1311,11 @@ bool Moonraker_Mqtt::connect(wxString& msg, const nlohmann::json& params) {
         time_sync_manager->reset();
     }
 
-    m_sn_mtx.lock();
-    std::string tmp_sn = m_sn;
-    m_sn_mtx.unlock();
+    std::string tmp_sn;
+    {
+        std::lock_guard<std::mutex> lock(m_sn_mtx);
+        tmp_sn = m_sn;
+    }
 
     if(tmp_sn == ""){
         BOOST_LOG_TRIVIAL(error) << "[Moonraker_Mqtt] SN is empty, cannot subscribe to topics";
@@ -1380,9 +1385,10 @@ bool Moonraker_Mqtt::disconnect(wxString& msg, const nlohmann::json& params) {
         m_notification_cbs.clear();
     }
 
-    m_sn_mtx.lock();
-    m_sn = "";
-    m_sn_mtx.unlock();
+    {
+        std::lock_guard<std::mutex> lock(m_sn_mtx);
+        m_sn = "";
+    }
     BOOST_LOG_TRIVIAL(info) << "[Moonraker_Mqtt] SN reset";
     wcp_loger.add_log("SN reset", false, "", "Moonraker_Mqtt", "info");
 
@@ -1424,9 +1430,10 @@ void Moonraker_Mqtt::async_subscribe_machine_info(const std::string& hash, std::
     if (need_subscribe) {
         std::string main_layer = "+";
 
-        m_sn_mtx.lock();
-        main_layer = m_sn;
-        m_sn_mtx.unlock();
+        {
+            std::lock_guard<std::mutex> lock(m_sn_mtx);
+            main_layer = m_sn;
+        }
 
         BOOST_LOG_TRIVIAL(info) << "[Moonraker_Mqtt] using SN topic: " << main_layer;
         wcp_loger.add_log("using SN topic: " + main_layer, false, "", "Moonraker_Mqtt", "info");
@@ -1566,9 +1573,10 @@ void Moonraker_Mqtt::test_async_wcp_mqtt_moonraker(const nlohmann::json& mqtt_re
         std::string main_layer = "+";
 
         if (wait_for_sn()) {
-            m_sn_mtx.lock();
-            main_layer = m_sn;
-            m_sn_mtx.unlock();
+            {
+                std::lock_guard<std::mutex> lock(m_sn_mtx);
+                main_layer = m_sn;
+            }
 
             if (main_layer == "+" || main_layer == "") {
                 BOOST_LOG_TRIVIAL(error) << "[Moonraker_Mqtt] invalid SN, removing response target";
@@ -1674,9 +1682,10 @@ void Moonraker_Mqtt::async_unsubscribe_machine_info(const std::string& hash, std
     if (no_cbs_left) {
         std::string main_layer = "+";
 
-        m_sn_mtx.lock();
-        main_layer = m_sn;
-        m_sn_mtx.unlock();
+        {
+            std::lock_guard<std::mutex> lock(m_sn_mtx);
+            main_layer = m_sn;
+        }
 
         std::string un_sub_msg = "success";
         std::shared_ptr<MqttClient> client = get_mqtt_client_tls();
@@ -2578,9 +2587,10 @@ bool Moonraker_Mqtt::send_to_request(
     std::shared_ptr<MqttClient> mqtt_client_tls = get_mqtt_client_tls();
     if (mqtt_client_tls) {
         std::string main_layer = "+";
-        m_sn_mtx.lock();
-        main_layer = m_sn;
-        m_sn_mtx.unlock();
+        {
+            std::lock_guard<std::mutex> lock(m_sn_mtx);
+            main_layer = m_sn;
+        }
 
         if (main_layer == "+" || main_layer == "") {
             BOOST_LOG_TRIVIAL(error) << "[Moonraker_Mqtt] invalid SN, removing response target";
@@ -2670,9 +2680,10 @@ void Moonraker_Mqtt::on_mqtt_tls_message_arrived(const std::string& topic, const
             if (pos != std::string::npos) {
                 std::string sn = topic.substr(0, pos);                
                 wcp_loger.add_log("extracted SN from response topic: " + sn, false, "", "Moonraker_Mqtt", "info");
-                m_sn_mtx.lock();
-                m_sn = sn;
-                m_sn_mtx.unlock();
+                {
+                    std::lock_guard<std::mutex> lock(m_sn_mtx);
+                    m_sn = sn;
+                }
             }
 
             on_response_arrived(payload);
@@ -2683,9 +2694,10 @@ void Moonraker_Mqtt::on_mqtt_tls_message_arrived(const std::string& topic, const
                 std::string sn = topic.substr(0, pos);                
                 wcp_loger.add_log("extracted SN from status topic: " + sn, false, "", "Moonraker_Mqtt", "info");
 
-                m_sn_mtx.lock();
-                m_sn = sn;
-                m_sn_mtx.unlock();
+                {
+                    std::lock_guard<std::mutex> lock(m_sn_mtx);
+                    m_sn = sn;
+                }
             }
 
             on_status_arrived(payload);
@@ -2697,9 +2709,10 @@ void Moonraker_Mqtt::on_mqtt_tls_message_arrived(const std::string& topic, const
                 std::string sn = topic.substr(0, pos);                
                 wcp_loger.add_log("extracted SN from notification topic: " + sn, false, "", "Moonraker_Mqtt", "info");
 
-                m_sn_mtx.lock();
-                m_sn = sn;
-                m_sn_mtx.unlock();
+                {
+                    std::lock_guard<std::mutex> lock(m_sn_mtx);
+                    m_sn = sn;
+                }
             }           
             on_notification_arrived(payload);
         }
@@ -2957,9 +2970,10 @@ void Moonraker_Mqtt::set_connection_lost(std::function<void()> callback) {
 std::string Moonraker_Mqtt::get_sn() {
     auto& wcp_loger = GUI::WCP_Logger::getInstance();
     std::string res = "";
-    m_sn_mtx.lock();
-    res = m_sn;
-    m_sn_mtx.unlock();
+    {
+        std::lock_guard<std::mutex> lock(m_sn_mtx);
+        res = m_sn;
+    }
     
     wcp_loger.add_log("get SN: " + res, false, "", "Moonraker_Mqtt", "info");
     return res;
