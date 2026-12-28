@@ -16,6 +16,7 @@ var m_Subfolder = '';
 var m_CurrentFolder = '';
 // "Include sub-folders": owned by the backend (persisted in AppConfig) and echoed in every listing.
 var m_Recursive = false;
+var m_SearchTimer = 0;
 
 function EscapeHtml(text)
 {
@@ -56,13 +57,21 @@ function OnInit()
 	TranslatePage();
 	m_SortMode = GetMyFilesSortMode();
 	$("#MyFilesSort").val(m_SortMode);
+	$("#MyFilesSearch").attr("placeholder", MyFilesText('t_mf29', "Search files"));
 	ShowPlatformHint();
 	SendMsg_GetMyFiles();
 	BindContextMenuChrome();
 	$(document).keydown(function (e) {
 		var typing = e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA');
-		if (e.keyCode === 27)
+		if (e.keyCode === 27) {
+			if (typing)
+				ClearMyFilesSearch();
 			ClearMyFilesSelection();
+		}
+		else if (e.keyCode === 70 && (e.ctrlKey || e.metaKey) && m_FileList.length > 0) {
+			e.preventDefault();
+			$("#MyFilesSearch").focus().select();
+		}
 		// A Mac's Delete key sends Backspace. Elsewhere Backspace only ever goes up, as the hint says.
 		else if ((e.keyCode === 46 || (e.keyCode === 8 && IsMacPlatform())) && m_SelectedPaths.length > 0 && !typing) {
 			e.preventDefault();
@@ -429,6 +438,7 @@ function UpdateHeaderState(folder, entryCount)
 		$("#MyFilesRefreshBtn").hide();
 		$("#MyFilesSortBlock").hide();
 		$("#MyFilesRecursiveBlock").hide();
+		$("#MyFilesSearch").hide();
 		$("#MyFilesHint").hide();
 	} else {
 		$("#MyFilesEmptyState").hide();
@@ -445,11 +455,13 @@ function UpdateHeaderState(folder, entryCount)
 			$("#RecentFileArea").hide();
 			$("#MyFilesSelectionBar").hide();
 			$("#MyFilesSortBlock").hide();
+			$("#MyFilesSearch").hide();
 			$("#MyFilesHint").hide();
 		} else {
 			$("#MyFilesEmptyList").hide();
 			$("#RecentFileArea").show();
 			$("#MyFilesSortBlock").css("display", "flex");
+			$("#MyFilesSearch").show();
 			$("#MyFilesHint").show();
 		}
 	}
@@ -538,11 +550,57 @@ function MyFileSortDate(item)
 	return /^\d{4}-\d{2}-\d{2}/.test(t) ? t : '';
 }
 
+// Lower case, and without accents where the web view can tell them apart from the letter.
+function MyFilesSearchKey(text)
+{
+	var key = String(text || '').toLowerCase();
+	return key.normalize ? key.normalize('NFD').replace(/[\u0300-\u036f]/g, '') : key;
+}
+
+function MyFilesSearchWords()
+{
+	var words = MyFilesSearchKey($("#MyFilesSearch").val()).split(/\s+/);
+	return words.filter(function (word) { return word !== ''; });
+}
+
+// Every word has to appear in the name, or in the folder of a file found further down.
+function FilterMyFiles(list, words)
+{
+	if (words.length <= 0)
+		return list;
+	return list.filter(function (item) {
+		var key = MyFilesSearchKey((item['rel_dir'] || '') + '/' + (item['project_name'] || ''));
+		return words.every(function (word) { return key.indexOf(word) >= 0; });
+	});
+}
+
+function OnMyFilesSearchInput()
+{
+	// The selection must never contain files that the search hides: Delete would remove them.
+	ClearMyFilesSelection();
+	m_LastClickedPath = '';
+	window.clearTimeout(m_SearchTimer);
+	m_SearchTimer = window.setTimeout(RenderMyFilesList, 120);
+}
+
+function ClearMyFilesSearch()
+{
+	window.clearTimeout(m_SearchTimer);
+	if ($("#MyFilesSearch").val() === '')
+		return;
+	$("#MyFilesSearch").val('');
+	RenderMyFilesList();
+}
+
 function ShowMyFilesList(payload)
 {
 	var folder = payload["folder"] || "";
+	var previousFolder = m_CurrentFolder;
 	m_Subfolder = payload["subfolder"] || "";
 	m_CurrentFolder = payload["current_folder"] || folder;
+	// A search belongs to the folder it was typed in, but survives a refresh.
+	if (m_CurrentFolder !== previousFolder)
+		$("#MyFilesSearch").val('');
 	m_Recursive = !!payload["recursive"];
 	$("#MyFilesRecursive").prop("checked", m_Recursive);
 	m_FileList = payload["response"] || [];
@@ -557,8 +615,9 @@ function RenderMyFilesList()
 {
 	$("#MyFilesSort").val(m_SortMode);
 
-	var pList = SortMyFiles(m_FileList);
+	var pList = SortMyFiles(FilterMyFiles(m_FileList, MyFilesSearchWords()));
 	var nTotal = pList.length;
+	$("#MyFilesNoMatch").toggle(nTotal <= 0 && m_FileList.length > 0);
 	var strHtml = '';
 	for (var n = 0; n < nTotal; n++) {
 		var OneFile = pList[n];

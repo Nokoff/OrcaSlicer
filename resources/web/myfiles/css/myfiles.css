@@ -368,3 +368,25 @@ body {
 	border-radius: 2px;
 	opacity: 0.85;
 }
+
+#MyFilesSearch {
+	box-sizing: border-box;
+	width: 180px;
+	height: 30px;
+	padding: 0 8px;
+	border: 1px solid #D9D9DE;
+	border-radius: 6px;
+	background: #FFFFFF;
+	color: inherit;
+	font: inherit;
+	outline: none;
+}
+
+#MyFilesSearch:focus {
+	border-color: #009688;
+}
+
+#MyFilesNoMatch {
+	padding: 40px 0;
+	text-align: center;
+}

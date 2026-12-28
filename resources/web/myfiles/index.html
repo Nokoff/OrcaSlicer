@@ -28,6 +28,7 @@
 		</div>
 		<div id="MyFilesActions">
 			<div id="MyFilesUpBtn" class="MyFilesActionBtn trans TextS1" tid="t_mf20" style="display:none;" onClick="OnMyFilesGoUp()">Up</div>
+			<input type="search" id="MyFilesSearch" class="TextS1" placeholder="Search files" autocomplete="off" spellcheck="false" style="display:none;" onInput="OnMyFilesSearchInput()" />
 			<label id="MyFilesRecursiveBlock" class="TextS2" title="">
 				<input type="checkbox" id="MyFilesRecursive" onChange="OnToggleMyFilesRecursive(this.checked)" />
 				<span class="trans" tid="t_mf27">Include sub-folders</span>
@@ -71,6 +72,10 @@
 
 	<div id="MyFilesEmptyList" style="display:none;">
 		<div class="Content-Title TextS1 trans" tid="t_mf6">No supported files found in this folder.</div>
+	</div>
+
+	<div id="MyFilesNoMatch" style="display:none;">
+		<div class="Content-Title TextS1 trans" tid="t_mf30">No files match your search.</div>
 	</div>
 
 	<div id="MyFilesTruncated" class="TextS2 trans" tid="t_mf21" style="display:none;">More files were found than can be listed at once — some are not shown.</div>

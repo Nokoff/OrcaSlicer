@@ -145,6 +145,8 @@ var LangText = {
     t_mf26: "Empty",
     t_mf27: "Include sub-folders",
     t_mf28: "No supported files in this folder or below it.",
+    t_mf29: "Search files",
+    t_mf30: "No files match your search.",
   },
     ca_ES: {
     t1: "Benvingut a Snapmaker Orca",
@@ -814,6 +816,9 @@ var LangText = {
     t_mf6: "此文件夹中未找到支持的文件。",
     t_mf7: "打开所在的文件夹",
     t_mf8: "刷新",
+    t_mf28: "此文件夹及其子文件夹中没有支持的文件。",
+    t_mf29: "搜索文件",
+    t_mf30: "没有匹配的文件。",
     wk1: "快速入门指南",
     wk2: "本文介绍了Snapmaker Orca的最基本用法。它指导用户配置软件，创建项目，并逐步完成第一个打印任务。",
     wk3: "基于项目的工作流",

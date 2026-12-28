@@ -31,6 +31,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <deque>
@@ -50,13 +51,18 @@ namespace {
 
 constexpr const char *k_config_key    = "my_files_path";
 constexpr const char *k_recursive_key = "my_files_recursive";
-constexpr int         k_max_files     = 500;
+constexpr int         k_max_files     = 2000;
 constexpr int         k_max_folders   = 500;
 // Depth limit for the "include sub-folders" mode, so a deep or looping tree cannot run away.
 constexpr int         k_max_depth     = 8;
 // Upper bound on the shallow scan behind each folder tile's "N files" badge, so a directory
 // holding tens of thousands of entries cannot stall the listing.
 constexpr int         k_max_count_scan = 2000;
+// How many model files are looked at to find the newest k_max_files.
+constexpr int         k_max_file_scan  = 20000;
+// The listing runs on the UI thread. Searching every sub-folder for a preview picture is the
+// slow part on a network drive, so past this budget the remaining folders get a plain icon.
+constexpr auto        k_preview_budget = std::chrono::milliseconds(1500);
 constexpr unsigned    k_thumb_size   = 192;
 constexpr int         k_max_thumbs   = 300;
 // Bumped whenever the renderer changes so previously cached (and possibly broken) tiles are redrawn.
@@ -526,9 +532,9 @@ void count_folder_contents(const fs::path &dir, int &files, int &folders)
 // Find a recent 3MF/STL below a folder for its tile preview. Keep the walk bounded and do not
 // follow symlinked directories, matching the safeguards used by the recursive file listing.
 void find_folder_preview(const fs::path &dir, int depth, int &scanned, fs::path &preview,
-                         std::time_t &preview_mtime)
+                         std::time_t &preview_mtime, std::chrono::steady_clock::time_point deadline)
 {
-    if (depth > k_max_depth || scanned >= k_max_count_scan)
+    if (depth > k_max_depth || scanned >= k_max_count_scan || std::chrono::steady_clock::now() > deadline)
         return;
 
     boost::system::error_code ec;
@@ -567,7 +573,7 @@ void find_folder_preview(const fs::path &dir, int depth, int &scanned, fs::path 
     for (const fs::path &subdir : subdirs) {
         if (scanned >= k_max_count_scan)
             break;
-        find_folder_preview(subdir, depth + 1, scanned, preview, preview_mtime);
+        find_folder_preview(subdir, depth + 1, scanned, preview, preview_mtime, deadline);
     }
 }
 
@@ -582,6 +588,7 @@ bool list_directory(const fs::path &dir, std::vector<FolderEntry> &folders, std:
     if (ec)
         return complete;
 
+    const auto preview_deadline = std::chrono::steady_clock::now() + k_preview_budget;
     for (; it != end; it.increment(ec)) {
         if (ec) {
             ec.clear();
@@ -604,13 +611,13 @@ bool list_directory(const fs::path &dir, std::vector<FolderEntry> &folders, std:
             entry.mtime = last_write_time_or_zero(p);
             count_folder_contents(p, entry.file_count, entry.folder_count);
             int preview_scanned = 0;
-            find_folder_preview(p, 0, preview_scanned, entry.preview_path, entry.preview_mtime);
+            find_folder_preview(p, 0, preview_scanned, entry.preview_path, entry.preview_mtime, preview_deadline);
             folders.push_back(std::move(entry));
             continue;
         }
         if (!MyFilesLibrary::is_supported_model_file(p.string()))
             continue;
-        if ((int) files.size() >= k_max_files) {
+        if ((int) files.size() >= k_max_file_scan) {
             complete = false;
             continue;
         }
@@ -628,7 +635,7 @@ bool list_directory(const fs::path &dir, std::vector<FolderEntry> &folders, std:
 // Returns false when the file cap was hit and entries had to be dropped.
 bool collect_files_recursive(const fs::path &dir, const std::string &rel_dir, int depth, std::vector<FileEntry> &files)
 {
-    if ((int) files.size() >= k_max_files)
+    if ((int) files.size() >= k_max_file_scan)
         return false;
     if (depth > k_max_depth)
         return true; // Deeper than we are willing to walk, but not a cap on what the user asked for.
@@ -659,7 +666,7 @@ bool collect_files_recursive(const fs::path &dir, const std::string &rel_dir, in
         }
         if (!MyFilesLibrary::is_supported_model_file(p.string()))
             continue;
-        if ((int) files.size() >= k_max_files) {
+        if ((int) files.size() >= k_max_file_scan) {
             complete = false;
             continue;
         }
@@ -1103,6 +1110,12 @@ void MyFilesLibrary::collect_files(nlohmann::json &out, int images)
             return a.mtime > b.mtime;
         return a.path.filename().string() < b.path.filename().string();
     });
+
+    // Cut after sorting: the disk order would drop files at random, often the newest ones.
+    if (files.size() > size_t(k_max_files)) {
+        files.resize(k_max_files);
+        g_listing_truncated = true;
+    }
 
     // dir == root / subdir, so a child's path relative to the root is just one more segment.
     const std::string subdir = get_current_subdir();

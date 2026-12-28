@@ -111,3 +111,13 @@
 #myfiles_context_menu .CT_Item:hover {
 	background: #3E3E45;
 }
+
+#MyFilesSearch {
+	border-color: #3E3E45;
+	background: #2b2b2f;
+	color: #E5E5E7;
+}
+
+#MyFilesSearch:focus {
+	border-color: #009688;
+}
