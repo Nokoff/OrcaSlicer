@@ -2,8 +2,17 @@
 
 ## 2.4.2-nokoff.11 - 2026-12-28
 
+### Added
+
+- My Files has a search box (Ctrl+F) that also looks at the folder names of files in sub-folders.
+
 ### Fixed
 
+- Models opened from a website can be paused and resumed without crashing or damaging the file, and cannot be saved outside the download folder.
+- A full disk, a blocked folder or the login page of a public Wi-Fi no longer crashes the application during downloads and update checks.
+- My Files lists the newest files first when a folder has too many to show, up to 2000 instead of 500.
+- Downloading several printer files at once no longer replaces files with the same name.
+- Preset updates can finish downloading on slow connections.
 - Sending a plate to the printer no longer uploads an older G-code file that had the same name.
 - Deleting a filament keeps the flushing volumes and planned colour changes of the remaining filaments.
 - Automatic flushing volumes into a support filament are now applied.
