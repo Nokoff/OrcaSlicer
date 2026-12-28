@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.4.2-nokoff.11 - 2026-12-28
 
 ### Fixed
 
