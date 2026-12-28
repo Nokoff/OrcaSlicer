@@ -122,7 +122,9 @@ bool Spoolman::ParseSpools(const std::string& body, std::vector<SpoolmanSpool>& 
         spool.remainingWeight = JsonNumber(item, "remaining_weight", -1.0);
         spool.location = JsonString(item, "location");
         spool.lotNumber = JsonString(item, "lot_nr");
-        spool.archived = item.value("archived", false);
+        // Not value(): it throws when the field is null, and this runs on the network thread.
+        const auto archived = item.find("archived");
+        spool.archived = archived != item.end() && archived->is_boolean() && archived->get<bool>();
 
         const auto filament = item.find("filament");
         if (filament != item.end() && filament->is_object())

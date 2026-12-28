@@ -868,7 +868,9 @@ void PresetUpdater::priv::download_profiles_resource_async(const std::string& ur
                 app.check_config_updates_from_updater(!isAuto_check);
             });
         })
-        .timeout_max(TIMEOUT_CONNECT)  
+        .timeout_connect(TIMEOUT_CONNECT)
+        // Limits the whole download, so leave time for slow connections
+        .timeout_max(300)
         .perform_sync();  
 }
 
@@ -1702,6 +1704,21 @@ PresetUpdater::~PresetUpdater()
 
 }
 
+// The updater runs on a plain thread, where an exception terminates the application. Neither an
+// unexpected server answer nor a locked file is worth that, and the next steps can still run.
+template<class Step> static bool run_update_step(const char *name, Step &&step)
+{
+	try {
+		step();
+		return true;
+	} catch (const std::exception &e) {
+		BOOST_LOG_TRIVIAL(error) << "[Orca Updater] " << name << " failed: " << e.what();
+	} catch (...) {
+		BOOST_LOG_TRIVIAL(error) << "[Orca Updater] " << name << " failed";
+	}
+	return false;
+}
+
 //BBS: change directories by design
 //BBS: refine the preset updater logic
 void PresetUpdater::sync(std::string http_url, std::string language, std::string plugin_version, PresetBundle *preset_bundle)
@@ -1712,22 +1729,22 @@ void PresetUpdater::sync(std::string http_url, std::string language, std::string
     VendorMap vendors = preset_bundle ? preset_bundle->vendors : VendorMap{};
 
 	p->thread = std::thread([this, vendors, http_url, language, plugin_version]() {
-		this->p->prune_tmps();
+		run_update_step("prune_tmps", [this] { this->p->prune_tmps(); });
 		if (p->cancel)
 			return;
-		this->p->sync_version();
+		run_update_step("sync_version", [this] { this->p->sync_version(); });
 		if (p->cancel)
 			return;
         if (!vendors.empty()) {
-		    this->p->sync_config();
+		    run_update_step("sync_config", [this] { this->p->sync_config(); });
 		    if (p->cancel)
 			    return;
             // Note: check_config_updates_from_updater will be called automatically after download completes in download_profiles_resource_async
         }
 		if (p->cancel)
 			return;
-        this->p->sync_plugins(http_url, plugin_version);
-        this->p->sync_printer_config(http_url);
+        run_update_step("sync_plugins", [&] { this->p->sync_plugins(http_url, plugin_version); });
+        run_update_step("sync_printer_config", [&] { this->p->sync_printer_config(http_url); });
 	
 	});
 }
@@ -1872,7 +1889,12 @@ void PresetUpdater::sync_config_async()
 	p->cancel = false;
 	p->thread = std::thread([this]() {
 		BOOST_LOG_TRIVIAL(debug) << "[Orca Updater] sync_config_async started";
-		this->p->sync_config(false);
+		if (!run_update_step("sync_config", [this] { this->p->sync_config(false); })) {
+			// The user asked for this check, so do not fail silently.
+			wxCommandEvent* evt = new wxCommandEvent(EVT_REQUEST_SERVER_FAIL);
+			evt->SetString(_L("The update server sent an unexpected response. Please check your network connection."));
+			GUI::wxGetApp().QueueEvent(evt);
+		}
 		// Note: check_config_updates_from_updater will be called automatically after download completes in download_profiles_resource_async
 	});
 }

@@ -340,7 +340,8 @@ struct DownloadQueue : public std::enable_shared_from_this<DownloadQueue>
                     if (file.is_open()) {
                         file.write(body.c_str(), body.size());
                         file.close();
-                        ok = true;
+                        // Fails as well when the disk is full
+                        ok = !file.fail();
                     }
                 } catch (const std::exception &e) {
                     BOOST_LOG_TRIVIAL(error) << "PrinterFiles: writing " << task.target << " failed: " << e.what();
@@ -991,7 +992,15 @@ void PrinterFilesDialog::download_selected()
             std::string  url   = entry_url(entry);
             if (url.empty())
                 continue;
-            wxFileName target(dir.GetPath(), from_u8(entry.name));
+            // Unlike the save dialog, choosing a folder does not ask before replacing files.
+            wxFileName     target(dir.GetPath(), from_u8(entry.name));
+            const wxString name  = target.GetName();
+            const auto     taken = [&target, &tasks] {
+                const std::string path = into_u8(target.GetFullPath());
+                return target.Exists() || std::any_of(tasks.begin(), tasks.end(), [&path](const DownloadTask &task) { return task.target == path; });
+            };
+            for (int version = 1; taken(); ++version)
+                target.SetName(wxString::Format("%s (%d)", name, version));
             tasks.push_back({url, into_u8(target.GetFullPath()), from_u8(entry.name)});
         }
     }

@@ -18804,7 +18804,8 @@ void Plater::import_model_id(wxString download_info)
         //wxString sError = error.what();
     }
 
-    bool download_ok = false;
+    // Shared by the download thread and the loop that updates the progress dialog
+    std::atomic<bool> download_ok { false };
     int retry_count = 0;
     const int max_retries = 3;
 
@@ -18812,13 +18813,17 @@ void Plater::import_model_id(wxString download_info)
     wxGetApp().mainframe->select_tab((size_t)MainFrame::TabPosition::tp3DEditor);
 
     /* prepare progress dialog */
-    bool cont = true;
+    std::atomic<bool> cont { true };
     bool cont_dlg = true;
-    bool cancel = false;
     wxString msg;
+    std::mutex msg_mutex;
+    const auto set_msg = [&msg, &msg_mutex](const wxString &text) {
+        std::lock_guard<std::mutex> lock(msg_mutex);
+        msg = text;
+    };
     wxString dlg_title = _L("Importing Model");
 
-    int percent = 0;
+    std::atomic<int> percent { 0 };
     ProgressDialog dlg(dlg_title,
         wxString(' ', 100) + "\n\n\n\n",
         100,    // range
@@ -18834,7 +18839,11 @@ void Plater::import_model_id(wxString download_info)
     p->project.reset();
 
     /* prepare project and profile */
-    boost::thread import_thread = Slic3r::create_thread([&percent, &cont, &cancel, &retry_count, max_retries, &msg, &target_path, &download_ok, download_url, &filename] {
+    boost::thread import_thread = Slic3r::create_thread([&percent, &cont, &retry_count, max_retries, &set_msg, &target_path, &download_ok, download_url, &filename] {
+        // Whatever ends this thread must also end the progress dialog. Nothing catches an
+        // exception above it, so an unwritable folder would terminate the application.
+        ScopeGuard stop_waiting([&cont] { cont = false; });
+        try {
 
         // Orca: NetworkAgent is not needed and only prevents this from running
 //        NetworkAgent* m_agent = Slic3r::GUI::wxGetApp().getAgent();
@@ -18843,7 +18852,7 @@ void Plater::import_model_id(wxString download_info)
         int res = 0;
         std::string http_body;
 
-        msg = _L("prepare 3mf file...");
+        set_msg(_L("prepare 3mf file..."));
 
         //gets the number of files with the same name
         std::vector<wxString>   vecFiles;
@@ -18860,7 +18869,7 @@ void Plater::import_model_id(wxString download_info)
 
             //check file suffix
             if (!extension.Contains(".3mf")) {
-                msg = _L("Download failed, unknown file format.");
+                set_msg(_L("Download failed, unknown file format."));
                 return;
             }
 
@@ -18892,7 +18901,7 @@ void Plater::import_model_id(wxString download_info)
         }
 
 
-        msg = _L("downloading project...");
+        set_msg(_L("downloading project..."));
 
         //target_path = wxStandardPaths::Get().GetTempDir().utf8_str().data();
 
@@ -18904,6 +18913,9 @@ void Plater::import_model_id(wxString download_info)
         if (filename.empty()) {
             filename = "untitled.3mf";
         }
+
+        // The name comes from a web link, so it must not lead out of the download folder.
+        filename = from_u8(sanitize_filename(into_u8(filename)));
 
         //target_path /= (boost::format("%1%_%2%.3mf") % filename % unique).str();
         target_path /= fs::path(filename.wc_str());
@@ -18917,7 +18929,7 @@ void Plater::import_model_id(wxString download_info)
 
         while (cont && retry_count < max_retries) {
             retry_count++;
-            http.on_progress([&percent, &cont, &msg, &filesize, &size_limit](Http::Progress progress, bool& cancel) {
+            http.on_progress([&percent, &cont, &set_msg, &filesize, &size_limit](Http::Progress progress, bool& cancel) {
 
                     if (!cont) cancel = true;
                     if (progress.dltotal != 0) {
@@ -18935,13 +18947,13 @@ void Plater::import_model_id(wxString download_info)
                     }
 
                     if (size_limit) {
-                        msg = _L("Download failed, File size exception.");
+                        set_msg(_L("Download failed, File size exception."));
                     }
                     else {
-                        msg = wxString::Format(_L("Project downloaded %d%%"), percent);
+                        set_msg(wxString::Format(_L("Project downloaded %d%%"), percent.load()));
                     }
                 })
-                .on_error([&msg, &cont, &retry_count, max_retries](std::string body, std::string error, unsigned http_status) {
+                .on_error([&set_msg, &cont, &retry_count, max_retries](std::string body, std::string error, unsigned http_status) {
                     (void)body;
                     BOOST_LOG_TRIVIAL(error) << format("Error getting: `%1%`: HTTP %2%, %3%",
                         body,
@@ -18949,32 +18961,42 @@ void Plater::import_model_id(wxString download_info)
                         error);
 
                     if (retry_count == max_retries) {
-                        msg = _L("Importing to Snapmaker Orca failed. Please download the file and manually import it.");
+                        set_msg(_L("Importing to Snapmaker Orca failed. Please download the file and manually import it."));
                         cont = false;
                     }
                 })
                 .on_complete([&cont, &download_ok, tmp_path, target_path](std::string body, unsigned /* http_status */) {
+                        fs::create_directories(target_path.parent_path());
                         fs::fstream file(tmp_path, std::ios::out | std::ios::binary | std::ios::trunc);
                         file.write(body.c_str(), body.size());
                         file.close();
+                        if (!file)
+                            throw Slic3r::RuntimeError("Cannot write " + tmp_path.string());
                         fs::rename(tmp_path, target_path);
-                        cont = false;
                         download_ok = true;
+                        cont = false;
                 }).perform_sync();
 
                 // for break while
                 //cont = false;
         }
 
+        } catch (const std::exception &e) {
+            BOOST_LOG_TRIVIAL(error) << "import_model_id: " << e.what();
+            set_msg(_L("Importing to Snapmaker Orca failed. Please download the file and manually import it."));
+        }
     });
 
     while (cont && cont_dlg) {
         wxMilliSleep(50);
-        cont_dlg = dlg.Update(percent, msg);
-        if (!cont_dlg) {
-            cont = cont_dlg;
-            cancel = true;
+        wxString text;
+        {
+            std::lock_guard<std::mutex> lock(msg_mutex);
+            text = msg;
         }
+        cont_dlg = dlg.Update(percent, text);
+        if (!cont_dlg)
+            cont = false;
 
         if (download_ok)
             break;
@@ -19007,7 +19029,8 @@ void Plater::import_model_id(wxString download_info)
         p->notification_manager->push_import_finished_notification(target_path.string(), target_path.parent_path().string(), false);
     }
     else {
-        if (!msg.empty()) {
+        // Nothing to report when the user cancelled
+        if (cont_dlg && !msg.empty()) {
             MessageDialog msg_wingow(nullptr, msg, wxEmptyString, wxICON_WARNING | wxOK);
             msg_wingow.SetSize(wxSize(FromDIP(480), -1));
             msg_wingow.ShowModal();

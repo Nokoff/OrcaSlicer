@@ -114,3 +114,11 @@ TEST_CASE("Spoolman errors are reported", "[Spoolman]")
     CHECK(Spoolman::ParseSpools(R"({"items": []})", spools, error));
     CHECK(spools.empty());
 }
+
+TEST_CASE("A spool with null or odd fields does not break the list", "[Spoolman]")
+{
+    std::vector<SpoolmanSpool> spools;
+    std::string error;
+    REQUIRE(Spoolman::ParseSpools(R"([{"id": 1, "archived": null, "filament": null}, {"id": "x", "archived": "no"}, 5])", spools, error));
+    CHECK(spools.size() == 2);
+}

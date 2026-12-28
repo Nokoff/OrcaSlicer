@@ -27,8 +27,8 @@ int UserManager::parse_json(std::string payload)
 {
     bool restored_json = false;
     json j;
-    json j_pre = json::parse(payload);
-    if (j_pre.empty()) {
+    json j_pre = json::parse(payload, nullptr, false);
+    if (j_pre.is_discarded() || j_pre.empty()) {
         return -1;
     }
 

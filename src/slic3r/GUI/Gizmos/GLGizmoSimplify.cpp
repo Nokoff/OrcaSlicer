@@ -524,6 +524,11 @@ void GLGizmoSimplify::process()
             } catch (SimplifyCanceledException&) {
                 std::lock_guard lk(m_state_mutex);
                 m_state.status = State::idle;
+            } catch (const std::exception& e) {
+                // E.g. out of memory on a huge mesh. Nothing above this thread catches it.
+                BOOST_LOG_TRIVIAL(error) << "Simplify failed: " << e.what();
+                std::lock_guard lk(m_state_mutex);
+                m_state.status = State::idle;
             }
 
             std::lock_guard lk(m_state_mutex);

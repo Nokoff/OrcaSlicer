@@ -127,6 +127,8 @@ struct Http::priv
 	std::thread io_thread;
 	Http::CompleteFn completefn;
 	Http::ErrorFn errorfn;
+	// Set right before the complete callback runs
+	bool response_ok { false };
 	Http::ProgressFn progressfn;
 	Http::IPResolveFn ipresolvefn;
 	Http::HeaderCallbackFn headerfn;
@@ -451,7 +453,7 @@ void Http::priv::http_perform()
 	::curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, headers_cb);
 
 	::curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
-#if LIBCURL_VERSION_MAJOR >= 7 && LIBCURL_VERSION_MINOR >= 32
+#if LIBCURL_VERSION_NUM >= 0x072000 // 7.32.0
 	::curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, xfercb);
 	::curl_easy_setopt(curl, CURLOPT_XFERINFODATA, static_cast<void*>(this));
 #ifndef _WIN32
@@ -508,6 +510,7 @@ void Http::priv::http_perform()
 
 		//BBS check success http status code
 		if (http_status >= 200 && http_status < 300) {
+			response_ok = true;
 			if (completefn) { completefn(std::move(buffer), http_status); }
 			if (ipresolvefn) {
 				char* ct;
@@ -759,7 +762,27 @@ Http::Ptr Http::perform()
 
 	if (self->p) {
 		auto io_thread = std::thread([self](){
-				self->p->http_perform();
+				// Nothing above this thread catches what a callback throws (typically a JSON
+				// error, e.g. for the login page of a public Wi-Fi served with status 200),
+				// and an exception leaving the thread terminates the application.
+				std::string error;
+				try {
+					self->p->http_perform();
+					return;
+				} catch (const std::exception &e) {
+					error = e.what();
+				} catch (...) {
+					error = "unknown exception";
+				}
+				BOOST_LOG_TRIVIAL(error) << "Http: a request callback failed: " << error;
+				if (!self->p->response_ok || !self->p->errorfn)
+					return;
+				// The caller is still waiting for an answer it could not process.
+				try {
+					self->p->errorfn(std::string(), "Unexpected response from the server: " + error, 0);
+				} catch (...) {
+					BOOST_LOG_TRIVIAL(error) << "Http: the error callback failed as well";
+				}
 			});
 		self->p->io_thread = std::move(io_thread);
 	}

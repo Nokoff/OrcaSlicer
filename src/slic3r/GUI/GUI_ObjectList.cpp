@@ -5915,7 +5915,15 @@ void GUI::ObjectList::smooth_mesh()
     m_smooth_mesh_thread = std::thread([this, plater, inputs, results, show_smooth_mesh_error_dlg]() {
         for (const SmoothJob &job : *inputs) {
             bool        ok = false;
-            TriangleMesh smoothed = TriangleMeshDeal::smooth_triangle_mesh(job.input, ok);
+            TriangleMesh smoothed;
+            try {
+                smoothed = TriangleMeshDeal::smooth_triangle_mesh(job.input, ok);
+            } catch (const std::exception &e) {
+                // Smoothing multiplies the triangles by four, so it can run out of memory.
+                // Nothing above this thread catches it: report the part as failed instead.
+                BOOST_LOG_TRIVIAL(error) << "Smooth mesh failed: " << e.what();
+                ok = false;
+            }
             results->push_back({job.object_id, job.volume, job.origin, ok ? std::make_optional(std::move(smoothed)) : std::nullopt});
         }
 

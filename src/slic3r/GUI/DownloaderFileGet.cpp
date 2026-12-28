@@ -1,5 +1,9 @@
 #include "DownloaderFileGet.hpp"
 
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
 #include <thread>
 #include <curl/curl.h>
 #include <boost/nowide/fstream.hpp>
@@ -104,6 +108,7 @@ struct FileGet::priv
 	wxEvtHandler* m_evt_handler;
 	boost::filesystem::path m_dest_folder;
 	boost::filesystem::path m_tmp_path; // path when ongoing download
+	boost::filesystem::path m_dest_path; // final path; empty until known, kept while paused
 	std::atomic_bool m_cancel { false };
 	std::atomic_bool m_pause  { false };
 	std::atomic_bool m_stopped { false }; // either canceled or paused - download is not running
@@ -112,6 +117,15 @@ struct FileGet::priv
 	priv(int ID, std::string&& url, const std::string& filename, wxEvtHandler* evt_handler, const boost::filesystem::path& dest_folder);
 
 	void get_perform();
+	// Entry point of the download thread: reports anything that is thrown instead of letting it
+	// terminate the application.
+	void run();
+
+	// First free variant of the name in the destination folder; empty when there is none
+	std::string find_free_filename(const std::string& filename) const;
+	void queue_error(const wxString& message);
+	void remove_temporary();
+	void finish();
 };
 
 FileGet::priv::priv(int ID, std::string&& url, const std::string& filename, wxEvtHandler* evt_handler, const boost::filesystem::path& dest_folder)
@@ -131,189 +145,246 @@ std::string extract_remote_filename(const std::string& str) {
         return "";
     }
 }
+
+// Status code of the last response in the headers received so far (there are several after a redirect)
+int last_http_status(const std::string& headers) {
+	size_t pos = headers.rfind("\nHTTP/");
+	pos = (pos == std::string::npos) ? 0 : pos + 1;
+	if (headers.compare(pos, 5, "HTTP/") != 0)
+		return 0;
+	pos = headers.find(' ', pos);
+	return pos == std::string::npos ? 0 : std::atoi(headers.c_str() + pos);
+}
+
+std::string FileGet::priv::find_free_filename(const std::string& filename) const
+{
+	const std::string extension     = boost::filesystem::path(filename).extension().string();
+	const std::string just_filename = filename.substr(0, filename.size() - extension.size());
+	std::string       candidate     = filename;
+	for (size_t version = 1;
+		 boost::filesystem::exists(m_dest_folder / candidate) ||
+		 boost::filesystem::exists(m_dest_folder / (candidate + "." + std::to_string(get_current_pid()) + ".download"));
+		 ++version) {
+		if (version > 999)
+			return {};
+		candidate = GUI::format("%1%(%2%)%3%", just_filename, std::to_string(version), extension);
+	}
+	return candidate;
+}
+
+void FileGet::priv::queue_error(const wxString& message)
+{
+	wxCommandEvent* evt = new wxCommandEvent(EVT_DWNLDR_FILE_ERROR);
+	evt->SetString(message);
+	evt->SetInt(m_id);
+	m_evt_handler->QueueEvent(evt);
+}
+
+void FileGet::priv::remove_temporary()
+{
+	boost::system::error_code ec;
+	if (!m_tmp_path.empty())
+		boost::filesystem::remove(m_tmp_path, ec);
+	m_written = 0;
+}
+
+void FileGet::priv::finish()
+{
+	if (m_dest_path.empty())
+		m_dest_path = m_dest_folder / m_filename;
+	boost::system::error_code ec;
+	boost::filesystem::rename(m_tmp_path, m_dest_path, ec);
+	if (ec) {
+		BOOST_LOG_TRIVIAL(error) << "Download: cannot rename " << m_tmp_path << " to " << m_dest_path << ": " << ec.message();
+		remove_temporary();
+		queue_error(GUI::format_wxstr(_L("Can't create file at %1%"), m_dest_path.string()));
+		return;
+	}
+
+	wxCommandEvent* evt = new wxCommandEvent(EVT_DWNLDR_FILE_COMPLETE);
+	evt->SetString(m_dest_path.wstring());
+	evt->SetInt(m_id);
+	m_evt_handler->QueueEvent(evt);
+}
+
+void FileGet::priv::run()
+{
+	try {
+		get_perform();
+	} catch (const std::exception& e) {
+		BOOST_LOG_TRIVIAL(error) << "Download failed: " << e.what();
+		remove_temporary();
+		queue_error(GUI::from_u8(e.what()));
+	}
+}
+
 void FileGet::priv::get_perform()
 {
 	assert(m_evt_handler);
 	assert(!m_url.empty());
-	assert(!m_filename.empty());
 	assert(boost::filesystem::is_directory(m_dest_folder));
 
 	m_stopped = false;
 
-	// open dest file
-	std::string extension;
-	if (m_written == 0)
-	{
-		boost::filesystem::path dest_path = m_dest_folder / m_filename;
-		extension = dest_path.extension().string();
-		std::string just_filename = m_filename.substr(0, m_filename.size() - extension.size());
-		std::string final_filename = just_filename;
-        // Find unsed filename 
-
-		size_t version = 0;
-		while (boost::filesystem::exists(m_dest_folder / (final_filename + extension)) || boost::filesystem::exists(m_dest_folder / (final_filename + extension + "." + std::to_string(get_current_pid()) + ".download")))
-		{
-			++version;
-			if (version > 999)
-			{
-				wxCommandEvent* evt = new wxCommandEvent(EVT_DWNLDR_FILE_ERROR);
-				evt->SetString(GUI::format_wxstr(L"Failed to find suitable filename. Last name: %1%." , (m_dest_folder / (final_filename + extension)).string()));
-				evt->SetInt(m_id);
-				m_evt_handler->QueueEvent(evt);
-				return;
-			}
-			final_filename = GUI::format("%1%(%2%)", just_filename, std::to_string(version));
+	if (m_written == 0) {
+		m_dest_path.clear();
+		if (m_filename.empty())
+			m_filename = "download";
+		const std::string free_filename = find_free_filename(sanitize_filename(m_filename));
+		if (free_filename.empty()) {
+			queue_error(GUI::format_wxstr(L"Failed to find suitable filename. Last name: %1%.", (m_dest_folder / m_filename).string()));
+			return;
 		}
-
-        m_filename = sanitize_filename(final_filename + extension);
-
-        m_tmp_path = m_dest_folder / (m_filename + "." + std::to_string(get_current_pid()) + ".download");
-
-		//the signals not work
-		//wxCommandEvent* evt = new wxCommandEvent(EVT_DWNLDR_FILE_NAME_CHANGE);
-		//evt->SetString(boost::nowide::widen(m_filename));
-		//evt->SetInt(m_id);
-		//m_evt_handler->QueueEvent(evt);
-	}
-	
-	boost::filesystem::path dest_path;
-	if(!extension.empty())
-		dest_path = m_dest_folder / m_filename;
-
-	wxString temp_path_wstring(m_tmp_path.wstring());
-	
-	BOOST_LOG_TRIVIAL(info) << GUI::format("Starting download from %1% to %2%. Temp path is %3%",m_url, dest_path, m_tmp_path);
-
-	FILE* file;
-	// open file for writting
-	if (m_written == 0)
-#ifndef __WIN32__
-        file = fopen(temp_path_wstring.c_str(), "wb");
-	else 
-		file = fopen(temp_path_wstring.c_str(), "ab");
-#else
-		file = _wfopen(temp_path_wstring.c_str(), L"wb");
-    else 
-		file = _wfopen(temp_path_wstring.c_str(), L"ab");
-#endif	
-
-	if (file == NULL) {
-		wxCommandEvent* evt = new wxCommandEvent(EVT_DWNLDR_FILE_ERROR);
-		// TRN %1% = file path
-		evt->SetString(GUI::format_wxstr(_L("Can't create file at %1%"), temp_path_wstring));
-		evt->SetInt(m_id);
-		m_evt_handler->QueueEvent(evt);
+		m_filename = free_filename;
+		m_tmp_path = m_dest_folder / (m_filename + "." + std::to_string(get_current_pid()) + ".download");
+		// Without an extension the name is only a placeholder, the response headers may have a better one.
+		if (boost::filesystem::path(m_filename).has_extension())
+			m_dest_path = m_dest_folder / m_filename;
+	} else if (m_written == m_absolute_size) {
+		// Paused after the last byte arrived
+		finish();
 		return;
 	}
 
-		std:: string range_string = std::to_string(m_written) + "-";
+	BOOST_LOG_TRIVIAL(info) << GUI::format("Starting download from %1% to %2%. Temp path is %3%", m_url, m_dest_path, m_tmp_path);
 
-		size_t written_previously = m_written;
-		size_t written_this_session = 0;
-		Http::get(m_url)
-			.size_limit(DOWNLOAD_SIZE_LIMIT) //more?
+	const auto open_file = [this](bool append) -> FILE* {
+#ifdef _WIN32
+		return _wfopen(m_tmp_path.wstring().c_str(), append ? L"ab" : L"wb");
+#else
+		return fopen(m_tmp_path.string().c_str(), append ? "ab" : "wb");
+#endif
+	};
+	std::unique_ptr<FILE, int (*)(FILE*)> file(open_file(m_written > 0), &fclose);
+	if (!file) {
+		// TRN %1% = file path
+		queue_error(GUI::format_wxstr(_L("Can't create file at %1%"), m_tmp_path.string()));
+		return;
+	}
+
+	const std::string range_string = std::to_string(m_written) + "-";
+	size_t written_previously   = m_written;
+	size_t written_this_session = 0;
+	int    http_status          = 0;
+	bool   write_failed         = false;
+
+	// Appends what arrived since the last call
+	const auto write_new_data = [&](const std::string& buffer) {
+		if (write_failed || buffer.size() <= written_this_session)
+			return;
+		if (written_previously > 0 && written_this_session == 0 && http_status == 200) {
+			// The server does not support resuming and sends the whole file again.
+			file.reset();
+			file.reset(open_file(false));
+			written_previously = 0;
+			m_written          = 0;
+		}
+		const size_t count = buffer.size() - written_this_session;
+		if (!file || fwrite(buffer.data() + written_this_session, 1, count, file.get()) != count) {
+			write_failed = true;
+			return;
+		}
+		written_this_session += count;
+		m_written = written_previously + written_this_session;
+	};
+
+	const auto fail_write = [&]() {
+		file.reset();
+		remove_temporary();
+		queue_error(GUI::format_wxstr(_L("Can't write to %1%. The disk may be full."), m_tmp_path.string()));
+	};
+
+	Http::get(m_url)
+		.size_limit(DOWNLOAD_SIZE_LIMIT) //more?
 		.set_range(range_string)
 		.on_header_callback([&](std::string header) {
-			if(dest_path.empty()) {
-				std::string filename = extract_remote_filename(header);
+			http_status = last_http_status(header);
+			if (m_dest_path.empty()) {
+				// The name comes from the server, so it must not contain a path.
+				const std::string filename = sanitize_filename(extract_remote_filename(header));
 				if (!filename.empty()) {
-					m_filename = filename;
-					dest_path = m_dest_folder / m_filename;
-					//the signals not work
-					//wxCommandEvent* evt = new wxCommandEvent(EVT_DWNLDR_FILE_NAME_CHANGE);
-					//evt->SetString(boost::nowide::widen(m_filename));
-					//evt->SetInt(m_id);
-					//m_evt_handler->QueueEvent(evt);
+					const std::string free_filename = find_free_filename(filename);
+					if (!free_filename.empty()) {
+						m_filename  = free_filename;
+						m_dest_path = m_dest_folder / m_filename;
+					}
 				}
 			}
 		})
 		.on_progress([&](Http::Progress progress, bool& cancel) {
 			// to prevent multiple calls into following ifs (m_cancel / m_pause)
-			if (m_stopped){
+			if (m_stopped) {
 				cancel = true;
 				return;
 			}
 			if (m_cancel) {
 				m_stopped = true;
-				fclose(file);
-				// remove canceled file
-				std::remove(m_tmp_path.string().c_str());
-				m_written = 0;
+				file.reset();
+				remove_temporary();
 				cancel = true;
 				wxCommandEvent* evt = new wxCommandEvent(EVT_DWNLDR_FILE_CANCELED);
 				evt->SetInt(m_id);
 				m_evt_handler->QueueEvent(evt);
 				return;
 				// TODO: send canceled event?
-			}		
+			}
 			if (m_pause) {
 				m_stopped = true;
-				fclose(file);
+				file.reset();
 				cancel = true;
 				if (m_written == 0)
-					std::remove(m_tmp_path.string().c_str());
+					remove_temporary();
 				wxCommandEvent* evt = new wxCommandEvent(EVT_DWNLDR_FILE_PAUSED);
 				evt->SetInt(m_id);
 				m_evt_handler->QueueEvent(evt);
 				return;
 			}
-			
-			if (m_absolute_size < progress.dltotal) {
-				m_absolute_size = progress.dltotal;
+
+			// The body of an error page is not part of the file
+			if (progress.dlnow == 0 || (http_status != 200 && http_status != 206))
+				return;
+
+			if (progress.buffer.size() > written_this_session + DOWNLOAD_MAX_CHUNK_SIZE)
+				write_new_data(progress.buffer);
+			if (write_failed) {
+				m_stopped = true;
+				cancel    = true;
+				fail_write();
+				return;
 			}
 
-			if (progress.dlnow != 0) {
-			if (progress.dlnow - written_this_session > DOWNLOAD_MAX_CHUNK_SIZE || progress.dlnow == progress.dltotal) {
-
-					std::string part_for_write = progress.buffer.substr(written_this_session, progress.dlnow);
-					fwrite(part_for_write.c_str(), 1, part_for_write.size(), file);
-
-					written_this_session = progress.dlnow;
-					m_written = written_previously + written_this_session;
-				}
-				wxCommandEvent* evt = new wxCommandEvent(EVT_DWNLDR_FILE_PROGRESS);
-				int             percent_total = m_absolute_size == 0 ? 0 : (written_previously + progress.dlnow) * 100 / m_absolute_size;
-				evt->SetString(std::to_string(percent_total));
-				evt->SetInt(m_id);
-				m_evt_handler->QueueEvent(evt);
-			}
-			
-		})
-		.on_error([&](std::string body, std::string error, unsigned http_status) {
-			if (file != NULL)
-				fclose(file);
-			wxCommandEvent* evt = new wxCommandEvent(EVT_DWNLDR_FILE_ERROR);
-			if (!error.empty())
-				evt->SetString(GUI::from_u8(error));
-			else
-				evt->SetString(GUI::from_u8(body));
+			const size_t offset = http_status == 200 ? 0 : written_previously;
+			if (progress.dltotal > 0)
+				m_absolute_size = offset + progress.dltotal;
+			wxCommandEvent* evt = new wxCommandEvent(EVT_DWNLDR_FILE_PROGRESS);
+			const int percent_total = m_absolute_size == 0 ? 0 : int((offset + progress.dlnow) * 100 / m_absolute_size);
+			evt->SetString(std::to_string(std::min(percent_total, 100)));
 			evt->SetInt(m_id);
 			m_evt_handler->QueueEvent(evt);
 		})
-		.on_complete([&](std::string body, unsigned /* http_status */) {
+		.on_error([&](std::string body, std::string error, unsigned status) {
+			file.reset();
+			remove_temporary();
+			// The body of an error response is usually a whole web page
+			queue_error(error.empty() ? wxString::Format("HTTP %u", status) : GUI::from_u8(error));
+		})
+		.on_complete([&](std::string body, unsigned status) {
+			http_status = int(status);
+			write_new_data(body);
+			// Closing flushes the rest, which can fail as well
+			if (write_failed || !file || fclose(file.release()) != 0) {
+				fail_write();
+				return;
+			}
 
-			// Orca: thingiverse need this
-			if (m_written < body.size())
-			{
-				// this code should never be entered. As there should be on_progress call after last bit downloaded.
-				std::string part_for_write = body.substr(m_written);
-				fwrite(part_for_write.c_str(), 1, part_for_write.size(), file);
-
-                wxCommandEvent* evt = new wxCommandEvent(EVT_DWNLDR_FILE_PROGRESS);
-                evt->SetString(std::to_string(100));
-                evt->SetInt(m_id);
-                m_evt_handler->QueueEvent(evt);
-            }
-			fclose(file);
-			boost::filesystem::rename(m_tmp_path, dest_path);
-
-			wxCommandEvent* evt = new wxCommandEvent(EVT_DWNLDR_FILE_COMPLETE);
-			evt->SetString(dest_path.wstring());
+			wxCommandEvent* evt = new wxCommandEvent(EVT_DWNLDR_FILE_PROGRESS);
+			evt->SetString(std::to_string(100));
 			evt->SetInt(m_id);
 			m_evt_handler->QueueEvent(evt);
+
+			finish();
 		})
 		.perform_sync();
-
 }
 
 FileGet::FileGet(int ID, std::string url, const std::string& filename, wxEvtHandler* evt_handler, const boost::filesystem::path& dest_folder)
@@ -342,7 +413,7 @@ void FileGet::get()
 	p->m_cancel = false;
 	p->m_pause = false;
 	p->m_io_thread = std::thread([this]() {
-		p->get_perform();
+		p->run();
 		});
 }
 
@@ -352,6 +423,8 @@ void FileGet::cancel()
 		if (p->m_io_thread.joinable()) {
 			p->m_cancel = true;
 			p->m_io_thread.join();
+			// A paused download leaves its partial file behind
+			p->remove_temporary();
 			wxCommandEvent* evt = new wxCommandEvent(EVT_DWNLDR_FILE_CANCELED);
 			evt->SetInt(p->m_id);
 			p->m_evt_handler->QueueEvent(evt);
@@ -381,7 +454,7 @@ void FileGet::resume()
 	p->m_cancel = false;
 	p->m_pause = false;
 	p->m_io_thread = std::thread([this]() {
-		p->get_perform();
+		p->run();
 		});
 }
 }

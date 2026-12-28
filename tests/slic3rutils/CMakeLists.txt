@@ -13,6 +13,7 @@ add_executable(${_TEST_NAME}_tests
     LocalRequest_test.cpp
     CollabConnection_test.cpp
     ProjectPaths_test.cpp
+    DownloaderFileGet_test.cpp
     ../../src/app_common/SentryWrapper.cpp
     ../../src/app_common/bury_point.cpp
     ../../src/common_func/common_func.cpp
@@ -60,6 +61,7 @@ add_executable(gateway_tests
     GatewayService_test.cpp
     GatewayDevice_test.cpp
     GatewayAccount_test.cpp
+    HttpCallback_test.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../../src/slic3r/Utils/ConnectionProcessManager.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../../src/slic3r/Utils/GatewayProtocol.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/../../src/slic3r/Utils/GatewayService.cpp
