@@ -177,7 +177,8 @@ jobs:
   upload_symbols:
     name: Upload Debug Symbols to Sentry
     needs: [build_orca]
-    if: ${{ !cancelled() && needs.build_orca.result == 'success' }}
+    # Needs the Sentry secrets of Snapmaker/OrcaSlicer.
+    if: ${{ !cancelled() && github.repository == 'Snapmaker/OrcaSlicer' && needs.build_orca.result == 'success' }}
     uses: ./.github/workflows/sentry_cli.yml
     with:
       os: ${{ inputs.os }}
