@@ -444,6 +444,13 @@ template<class Task> static void run_request_task(const std::weak_ptr<SSWCP_Inst
     });
 }
 
+// A thread running task under run_request_task(). Callers pass one lambda that captures by value: MSVC rejects a
+// by-reference lambda nested in the thread's own when a further lambda inside it copies the captures.
+template<class Task> static std::thread request_thread(const std::weak_ptr<SSWCP_Instance>& instance, Task task)
+{
+    return std::thread([instance, task = std::move(task)]() { run_request_task(instance, task); });
+}
+
 bool SSWCP_Instance::m_first_connected = true;
 
 // Base SSWCP_Instance implementation
@@ -787,7 +794,7 @@ void SSWCP_Instance::sw_GetActiveFile()
         if (m_work_thread.joinable())
             m_work_thread.join();
 
-        m_work_thread = std::thread([file_path, file_name, weak_self]() { run_request_task(weak_self, [&]() {
+        m_work_thread = request_thread(weak_self, [file_path, file_name, weak_self]() {
             auto        self       = weak_self.lock();
             if (!self)
                 return;
@@ -820,7 +827,7 @@ void SSWCP_Instance::sw_GetActiveFile()
                 });
                 return;
             }
-        }); });
+        });
 
     } else {
         m_res_data["file_name"] = file_name;
@@ -930,7 +937,7 @@ void SSWCP_Instance::sw_GetFileStream() {
                 m_work_thread.join();
             }
 
-            m_work_thread = std::thread([file_path, file_name, weak_self]() { run_request_task(weak_self, [&]() {
+            m_work_thread = request_thread(weak_self, [file_path, file_name, weak_self]() {
                 auto self = weak_self.lock();
                 if (!self) {
                     return;
@@ -971,7 +978,7 @@ void SSWCP_Instance::sw_GetFileStream() {
                     self->send_to_js();
                     self->finish_job();
                 });
-            }); });
+            });
         } else {
             std::string download_url = make_wcp_download_url(file_path);
             std::weak_ptr<SSWCP_Instance> weak_self = shared_from_this();
@@ -979,7 +986,7 @@ void SSWCP_Instance::sw_GetFileStream() {
                 m_work_thread.join();
             }
 
-            m_work_thread = std::thread([file_path, file_name, download_url, weak_self]() { run_request_task(weak_self, [&]() {
+            m_work_thread = request_thread(weak_self, [file_path, file_name, download_url, weak_self]() {
                 auto self = weak_self.lock();
                 if (!self) {
                     return;
@@ -1004,7 +1011,7 @@ void SSWCP_Instance::sw_GetFileStream() {
                     self->send_to_js();
                     self->finish_job();
                 });
-            }); });
+            });
         }
     }
     catch (std::exception& e) {
@@ -2211,7 +2218,7 @@ void SSWCP_MachineOption_Instance::sw_GetPrintZip()
         if (m_work_thread.joinable())
             m_work_thread.join();
 
-        m_work_thread       = std::thread([oriname, targetname, weak_self]() { run_request_task(weak_self, [&]() {
+        m_work_thread       = request_thread(weak_self, [oriname, targetname, weak_self]() {
             auto self = weak_self.lock();
             if (self) {
                 std::string zipname = generate_zip_path(oriname, targetname);
@@ -2231,7 +2238,7 @@ void SSWCP_MachineOption_Instance::sw_GetPrintZip()
                     }
                 });
             }
-        }); });
+        });
 
     }
     catch (std::exception& e) {
