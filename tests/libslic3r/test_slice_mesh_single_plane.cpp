@@ -1,10 +1,72 @@
 #include <catch2/catch_test_macros.hpp>
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <iostream>
 
 #include <libslic3r/TriangleMesh.hpp>
 #include <libslic3r/TriangleMeshSlicer.hpp>
 #include <libslic3r/Geometry.hpp>
 
 using namespace Slic3r;
+
+TEST_CASE("Multi-plane slicing preserves directed contours across batches", "[TriangleMeshSlicer]")
+{
+    // A parallel slice can start the same closed contour at a different vertex.
+    auto normalize = [](Polygons &layer) {
+        for (auto &polygon : layer) {
+            auto &pts = polygon.points;
+            auto first = std::min_element(pts.begin(), pts.end(), [](const Point &a, const Point &b) {
+                return a.x() == b.x() ? a.y() < b.y() : a.x() < b.x();
+            });
+            std::rotate(pts.begin(), first, pts.end());
+        }
+    };
+    const std::vector<float> zs{-1.f, 0.f, 0.05f, 2.f, 9.75f, 10.f, 11.f};
+    const MeshSlicingParams params;
+    // Use exactly representable XY coordinates so the single-plane and multi-plane
+    // scaling paths agree even before rounding to integer contour coordinates.
+    auto cylinder = its_make_cylinder(5., 10., 2 * PI / 1025);
+    for (auto &vertex : cylinder.vertices) {
+        vertex.x() = std::round(vertex.x() * 64.f) / 64.f;
+        vertex.y() = std::round(vertex.y() * 64.f) / 64.f;
+    }
+    for (const auto &mesh : {its_make_cube(10., 10., 10.), cylinder}) {
+        auto layers = slice_mesh(mesh, zs, params);
+        REQUIRE(layers.size() == zs.size());
+        for (size_t i = 0; i < zs.size(); ++i) {
+            CAPTURE(i);
+            auto expected = detail::slice_mesh_single_plane_reference(mesh, zs[i], params);
+            normalize(expected);
+            normalize(layers[i]);
+            REQUIRE(layers[i].size() == expected.size());
+            for (size_t j = 0; j < expected.size(); ++j)
+                REQUIRE(layers[i][j].points == expected[j].points);
+        }
+    }
+}
+
+TEST_CASE("Multi-plane slicing throughput", "[.benchmark][TriangleMeshSlicer]")
+{
+    for (bool sphere : {true, false}) {
+        const auto mesh = sphere ? its_make_sphere(50., 2 * PI / 600) : its_make_cylinder(50., 100., 2 * PI / 1200);
+        std::vector<float> zs;
+        for (int i = 0; i < 500; ++i)
+            zs.push_back((i + 0.5f) * 0.2f - (sphere ? 50.f : 0.f));
+        std::vector<double> times;
+        for (int run = 0; run < 10; ++run) {
+            const auto start = std::chrono::steady_clock::now();
+            const auto layers = slice_mesh(mesh, zs, MeshSlicingParams{});
+            const std::chrono::duration<double, std::milli> elapsed = std::chrono::steady_clock::now() - start;
+            if (run > 0)
+                times.push_back(elapsed.count());
+            REQUIRE(layers.size() == zs.size());
+            REQUIRE(std::all_of(layers.begin(), layers.end(), [](const Polygons &layer) { return layer.size() == 1; }));
+        }
+        std::sort(times.begin(), times.end());
+        std::cout << (sphere ? "Sphere" : "Cylinder") << " median " << times[times.size() / 2] << " ms\n";
+    }
+}
 
 static void require_same_slices(const indexed_triangle_set &its, const Transform3d &trafo)
 {
