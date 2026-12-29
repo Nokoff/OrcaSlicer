@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- The update check looks for new Nokoff releases instead of Snapmaker's, both at startup and from Help > Check for Update. Copies installed before this fix need one last manual update to get it.
+
 ## 2.4.2-nokoff.11 - 2026-12-28
 
 ### Added

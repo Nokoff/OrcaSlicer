@@ -599,6 +599,9 @@ private:
     std::chrono::system_clock::time_point  last_active_point;
 
     void            check_preset_version();
+    // Looks for a newer release of this fork on GitHub. Replaces the Snapmaker checks below, which would offer
+    // Snapmaker's build; those are only kept to ease merging from upstream.
+    void            check_fork_release(bool by_user = false);
     void            check_new_version_sf(bool show_tips = false, bool by_user = false);
     // Main-thread deferral of check_new_version_sf for the HTTP callback paths
     void            defer_check_new_version_sf(bool show_tips = false, bool by_user = false);

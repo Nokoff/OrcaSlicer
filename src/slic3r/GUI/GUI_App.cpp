@@ -100,6 +100,7 @@
 #include "GeneratedConfig.hpp"
 
 #include "../Utils/PresetUpdater.hpp"
+#include "../Utils/ForkRelease.hpp"
 #include "../Utils/PrintHost.hpp"
 #include "../Utils/Process.hpp"
 #include "../Utils/MacDarkMode.hpp"
@@ -1396,7 +1397,7 @@ void GUI_App::post_init()
             std::string network_ver = Slic3r::NetworkAgent::get_version();
             bool sys_preset = app_config->get("sync_system_preset") == "true";
             preset_updater->sync(http_url, language, network_ver, sys_preset ? preset_bundle : nullptr);
-            request_version_from_config(false, false);
+            check_fork_release();
         }
     });
 }
@@ -2904,7 +2905,8 @@ bool GUI_App::on_init_inner()
                 bool skip_this_version = false;
                 if (!skip_version_str.empty()) {
                     BOOST_LOG_TRIVIAL(info) << "new version = " << version_info.version_str << ", skip version = " << skip_version_str;
-                    if (version_info.version_str <= skip_version_str) {
+                    // Only the skipped release itself: as text "nokoff.10" sorts before "nokoff.9".
+                    if (version_info.version_str == skip_version_str) {
                         skip_this_version = true;
                     } else {
                         app_config->set("skip_version", "");
@@ -5198,6 +5200,63 @@ struct VersionCheckCbScope {
     ~VersionCheckCbScope() { GUI_App::m_version_check_cbs_inflight.fetch_sub(1); }
 };
 } // namespace
+
+void GUI_App::check_fork_release(bool by_user)
+{
+    // Failures only matter to a user who asked; the check at startup stays quiet.
+    auto report_failure = [by_user]() {
+        if (!by_user)
+            return;
+        wxCommandEvent* evt = new wxCommandEvent(EVT_REQUEST_SERVER_FAIL);
+        evt->SetString(_L("Could not check for updates. Check your internet connection and try again later."));
+        GUI::wxGetApp().QueueEvent(evt);
+    };
+
+    Http::get(app_config->version_check_url(true))
+        .clear_headers() // GitHub has no use for the device ID
+        .header("Accept", "application/vnd.github+json")
+        .timeout_connect(TIMEOUT_CONNECT)
+        .timeout_max(30)
+        .on_error([this, report_failure](std::string, std::string error, unsigned http_status) {
+            VersionCheckCbScope inflight_cb;
+            if (!GUI_App::m_app_alive.load())
+                return;
+            BOOST_LOG_TRIVIAL(warning) << format("check_fork_release: HTTP %1%, %2%", http_status, error);
+            CallAfter(report_failure);
+        })
+        .on_complete([this, by_user, report_failure](std::string body, unsigned http_status) {
+            VersionCheckCbScope inflight_cb;
+            if (!GUI_App::m_app_alive.load())
+                return;
+            auto release = ForkRelease::parse_latest(body);
+            if (!release) {
+                BOOST_LOG_TRIVIAL(warning) << format("check_fork_release: HTTP %1%, not a release", http_status);
+                CallAfter(report_failure);
+                return;
+            }
+            // version_info is read by the dialogs, so only touch it on the main thread.
+            CallAfter([this, by_user, release = std::move(*release)] {
+                if (m_is_closing)
+                    return;
+                if (!ForkRelease::is_newer(release.version, NOKOFF_VERSION)) {
+                    if (by_user)
+                        no_new_version();
+                    return;
+                }
+                version_info.version_str   = release.version;
+                version_info.description   = release.notes;
+                version_info.url           = release.url;
+                version_info.force_upgrade = false;
+
+                wxCommandEvent* evt = new wxCommandEvent(EVT_SLIC3R_VERSION_ONLINE);
+                evt->SetString(version_info.url);
+                if (by_user)
+                    evt->SetInt(UPDATE_BY_USER);
+                QueueEvent(evt);
+            });
+        })
+        .perform();
+}
 
 void GUI_App::check_new_version_sf(bool show_tips, bool by_user)
 {

@@ -2771,7 +2771,7 @@ static wxMenu* generate_help_menu()
     append_menu_item(
         helpMenu, wxID_ANY, _L("Check for Update"), _L("Check for Update"),
         [](wxCommandEvent&) {
-            wxGetApp().request_version_from_config(true, UPDATE_BUSER);
+            wxGetApp().check_fork_release(UPDATE_BUSER);
         }, "", nullptr, []() {
             return true;
         });

@@ -111,6 +111,16 @@ target_link_libraries(my_files_move_tests Catch2::Catch2WithMain boost_libs)
 set_property(TARGET my_files_move_tests PROPERTY FOLDER "tests")
 catch_discover_tests(my_files_move_tests TEST_PREFIX "my_files_move: " EXTRA_ARGS ${CATCH_EXTRA_ARGS})
 
+# A mistake here sends users to the wrong build or hides new releases, so test it without the GUI.
+add_executable(fork_release_tests
+    ForkRelease_test.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../src/slic3r/Utils/ForkRelease.cpp
+    )
+target_include_directories(fork_release_tests PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/deps_src)
+target_link_libraries(fork_release_tests Catch2::Catch2WithMain)
+set_property(TARGET fork_release_tests PROPERTY FOLDER "tests")
+catch_discover_tests(fork_release_tests TEST_PREFIX "fork_release: " EXTRA_ARGS ${CATCH_EXTRA_ARGS})
+
 set(_FILAMENT_TEST_NAME filament_dropdown_mapping)
 add_executable(${_FILAMENT_TEST_NAME}_tests FilamentDropDown_test.cpp)
 target_compile_definitions(${_FILAMENT_TEST_NAME}_tests PRIVATE wxDEBUG_LEVEL=0)

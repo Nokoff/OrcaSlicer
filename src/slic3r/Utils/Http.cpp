@@ -598,6 +598,16 @@ Http& Http::remove_header(std::string name)
 	return *this;
 }
 
+Http& Http::clear_headers()
+{
+	if (p) {
+		::curl_slist_free_all(p->headerlist);
+		p->headerlist = curl_slist_append(nullptr, "Expect:"); // as in the constructor of priv
+	}
+
+	return *this;
+}
+
 // Authorization by HTTP digest, based on RFC2617.
 Http& Http::auth_digest(const std::string &user, const std::string &password)
 {

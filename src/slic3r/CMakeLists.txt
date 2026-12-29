@@ -681,6 +681,8 @@ set(SLIC3R_GUI_SOURCES
     Utils/OctoPrint.hpp
     Utils/PresetUpdater.cpp
     Utils/PresetUpdater.hpp
+    Utils/ForkRelease.cpp
+    Utils/ForkRelease.hpp
     Utils/MyFilesMove.cpp
     Utils/MyFilesMove.hpp
     Utils/LocalRequest.hpp
