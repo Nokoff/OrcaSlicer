@@ -40,6 +40,8 @@ if "%native%"=="ON" (
     set build_dir=build-native
     set "NATIVE_FLAGS=-DSLIC3R_MSVC_ARCH=AVX512 -DSLIC3R_MSVC_LTO=ON"
 )
+@REM GitHub runners may lack AVX-512, so they cannot run the encoding checker built with it.
+if "%native%"=="ON" if defined GITHUB_ACTIONS set "NATIVE_FLAGS=%NATIVE_FLAGS% -DSLIC3R_ENC_CHECK=OFF"
 echo build type set to %build_type%
 
 setlocal DISABLEDELAYEDEXPANSION 

@@ -1,46 +1,174 @@
 name: Release
 
-# Builds the Windows installer and attaches it to a GitHub Release on this repo.
-# Pushing a v* tag is the normal path; workflow_dispatch is there for re-runs and
-# for cutting a release without moving a tag first.
+# Builds the standard and AVX-512 Windows installers and portable zips with the
+# same packaging script as local builds, and attaches them to a GitHub Release.
+# Start it by hand on the commit to release, or by pushing its v* tag. The tag
+# comes from version.inc; a manual run creates it when the release is published.
 #
-# The release is created as a DRAFT so a stray tag can never publish on its own.
-# Review the assets on the Releases page and hit Publish. To make tags publish
-# straight away, set draft: false in the "Publish GitHub release" step below.
+# The release is created as a DRAFT so a stray run can never publish on its own.
+# Review the assets on the Releases page and hit Publish.
 
 on:
   push:
     tags:
       - 'v*'
   workflow_dispatch:
-    inputs:
-      tag:
-        description: 'Tag to publish the release under (e.g. v2.3.5-nokoff.1)'
-        required: true
-        type: string
 
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
-jobs:
-  build:
-    name: Build Windows
-    # Reuses the same chain the nightly build uses: check dep cache -> build deps
-    # if needed -> build slicer, cpack the NSIS installer and upload it as an artifact.
-    uses: ./.github/workflows/build_check_cache.yml
-    with:
-      os: windows-2022
-      build-deps-only: false
-    secrets: inherit
+permissions:
+  contents: read
 
-  publish:
-    name: Publish release
+jobs:
+  deps:
+    name: Dependencies
+    runs-on: windows-2022
+    outputs:
+      cache-key: ${{ steps.key.outputs.key }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          lfs: 'true'
+          submodules: recursive
+
+      - name: Check that the tag matches version.inc
+        if: github.event_name == 'push'
+        shell: bash
+        run: |
+          version=$(sed -nE 's/^set\(Snapmaker_VERSION "(.*)"\).*/\1/p' version.inc | tr -d '\r')
+          release=$(sed -nE 's/^set\(NOKOFF_RELEASE "(.*)"\).*/\1/p' version.inc | tr -d '\r')
+          test "$GITHUB_REF_NAME" = "v$version-nokoff.$release"
+
+      # Same key and path as build_check_cache.yml, so the nightly build shares it.
+      - name: Compute the cache key
+        id: key
+        shell: bash
+        run: echo "key=windows-2022-cache-orcaslicer_deps-build-${{ hashFiles('deps/**') }}" >> "$GITHUB_OUTPUT"
+
+      - name: Look up cached dependencies
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/deps/build/OrcaSlicer_dep
+          key: ${{ steps.key.outputs.key }}
+          lookup-only: true
+
+      - uses: lukka/get-cmake@latest
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          cmakeVersion: "~3.28.0"
+
+      - uses: microsoft/setup-msbuild@v2
+        if: steps.cache.outputs.cache-hit != 'true'
+
+      - name: Build dependencies
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          choco install strawberryperl
+          .\build_release_vs2022.bat deps
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  build:
+    name: Build ${{ matrix.variant }}
+    needs: deps
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: x64
+            target: slicer
+            directory: build
+            suffix: ''
+          - variant: avx512-x64
+            target: native
+            directory: build-native
+            suffix: '-avx512'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          lfs: 'true'
+          submodules: recursive
+
+      - name: Load dependencies
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ github.workspace }}/deps/build/OrcaSlicer_dep
+          key: ${{ needs.deps.outputs.cache-key }}
+          fail-on-cache-miss: true
+
+      - uses: lukka/get-cmake@latest
+        with:
+          cmakeVersion: "~3.28.0"
+
+      - uses: microsoft/setup-msbuild@v2
+
+      - name: Install NSIS
+        run: choco install nsis
+
+      - name: Build
+        env:
+          WindowsSdkDir: 'C:\Program Files (x86)\Windows Kits\10\'
+          WindowsSDKVersion: '10.0.26100.0\'
+        run: |
+          .\build_release_vs2022.bat ${{ matrix.target }}
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package the installer
+        run: |
+          .\scripts\packaging\build_windows_installer.ps1 -BuildDirectory ${{ matrix.directory }} `
+            -NsisDirectory "C:\Program Files (x86)\NSIS" -PackageSuffix x64
+
+      - name: Package the portable zip and checksums
+        run: |
+          $ErrorActionPreference = "Stop"
+          $build = Resolve-Path "${{ matrix.directory }}"
+          $payload = @(Get-ChildItem $build -Directory -Filter "installer-stage-*")
+          if ($payload.Count -ne 1) { throw "Expected one installer payload." }
+          $installer = @(Get-ChildItem "$build\installer\*${{ matrix.variant }}.exe")
+          if ($installer.Count -ne 1) { throw "Expected one installer." }
+
+          New-Item -ItemType Directory dist | Out-Null
+          Move-Item $payload[0].FullName "dist\Snapmaker_Orca"
+          Copy-Item $installer[0].FullName dist
+          $portable = $installer[0].BaseName.Replace("_Installer_", "_Portable_") + ".zip"
+          Push-Location dist
+          & "C:\Program Files\7-Zip\7z.exe" a -tzip $portable Snapmaker_Orca
+          if ($LASTEXITCODE -ne 0) { throw "Zipping failed." }
+          foreach ($file in @($installer[0].Name, $portable)) {
+            $hash = (Get-FileHash $file).Hash.ToLower()
+            [IO.File]::WriteAllText("$PWD\$file.sha256", "$hash  $file`n")
+          }
+          Pop-Location
+          Get-ChildItem dist
+
+      # The runner may not have AVX-512, so only the standard build can be started.
+      - name: Start the packaged application
+        if: matrix.suffix == ''
+        run: |
+          $app = Start-Process "dist\Snapmaker_Orca\snapmaker-orca.exe" -ArgumentList "--help" -PassThru
+          $null = $app.Handle
+          if (-not $app.WaitForExit(120000)) { $app.Kill(); throw "The application did not exit." }
+          if ($app.ExitCode -ne 0) { throw "The application failed with exit code $($app.ExitCode)." }
+
+      - name: Upload packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.variant }}
+          path: |
+            dist/*.exe
+            dist/*.zip
+            dist/*.sha256
+          compression-level: 0
+          if-no-files-found: error
+
+  draft:
+    name: Draft release
     needs: build
-    # The build chain ends with a sentry_cli job that needs secrets this fork may not
-    # have. Don't let that stop the release - if the installer really is missing, the
-    # download step below fails loudly instead.
-    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -48,43 +176,46 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Resolve version and tag
-        id: vars
+      - name: Download packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+
+      - name: Check packages and write the release notes
+        id: notes
         run: |
-          # Must match the artifact name build_orca.yml derives from version.inc.
-          ver_pure=$(grep 'set(Snapmaker_VERSION' version.inc | cut -d '"' -f2)
-          echo "ver=V$ver_pure" >> $GITHUB_OUTPUT
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "tag=${{ inputs.tag }}" >> $GITHUB_OUTPUT
-          else
-            echo "tag=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
-          fi
-        shell: bash
+          version=$(sed -nE 's/^set\(Snapmaker_VERSION "(.*)"\).*/\1/p' version.inc | tr -d '\r')
+          release=$(sed -nE 's/^set\(NOKOFF_RELEASE "(.*)"\).*/\1/p' version.inc | tr -d '\r')
+          full="$version-nokoff.$release"
+          cd dist
+          for kind in "Installer_V$full-x64.exe" "Installer_V$full-avx512-x64.exe" "Portable_V$full-x64.zip" "Portable_V$full-avx512-x64.zip"; do
+            sha256sum -c "Snapmaker_Orca_Windows_$kind.sha256"
+          done
+          sha256sum *.exe *.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          cd ..
+          # The application shows these notes when it offers the update.
+          tr -d '\r' < CHANGELOG.md | awk -v v="$full" '/^## /{on=($2==v); next} on' > notes.md
+          grep -q '[^[:space:]]' notes.md
+          cat >> notes.md <<EOF
 
-      - name: Download Windows installer
-        uses: actions/download-artifact@v4
-        with:
-          name: Snapmaker_Orca_Windows_${{ steps.vars.outputs.ver }}
-          path: dist
+          ### Which file to download
 
-      - name: Download Windows portable archive
-        uses: actions/download-artifact@v4
-        with:
-          name: Snapmaker_Orca_Windows_${{ steps.vars.outputs.ver }}_portable
-          path: dist
+          - Standard, for any 64-bit Windows PC: \`Snapmaker_Orca_Windows_Installer_V$full-x64.exe\`
+          - AVX-512, for CPUs such as AMD Zen 4 or newer: \`Snapmaker_Orca_Windows_Installer_V$full-avx512-x64.exe\`
+          - The Portable zips are the same builds without an installer.
+          EOF
+          echo "version=$full" >> "$GITHUB_OUTPUT"
 
-      - name: Show what will be released
-        run: ls -lh dist
-        shell: bash
-
-      - name: Publish GitHub release
+      - name: Create the draft
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.vars.outputs.tag }}
-          name: Snapmaker Orca ${{ steps.vars.outputs.tag }}
+          tag_name: v${{ steps.notes.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          name: Snapmaker Orca ${{ steps.notes.outputs.version }}
+          body_path: notes.md
           draft: true
-          generate_release_notes: true
           fail_on_unmatched_files: true
-          files: |
-            dist/*.exe
-            dist/*_portable.zip
+          files: dist/*

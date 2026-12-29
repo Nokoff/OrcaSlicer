@@ -1,12 +1,6 @@
 # Changelog
 
-## Unreleased
-
-### Fixed
-
-- The update check looks for new Nokoff releases instead of Snapmaker's, both at startup and from Help > Check for Update. Copies installed before this fix need one last manual update to get it.
-
-## 2.4.2-nokoff.11 - 2026-12-28
+## 2.4.2-nokoff.11 - 2026-12-29
 
 ### Added
 
@@ -14,6 +8,7 @@
 
 ### Fixed
 
+- The update check now offers new Nokoff releases. It asked Snapmaker's servers before and never found them. This is the last release you need to download by hand.
 - Models opened from a website can be paused and resumed without crashing or damaging the file, and cannot be saved outside the download folder.
 - A full disk, a blocked folder or the login page of a public Wi-Fi no longer crashes the application during downloads and update checks.
 - My Files lists the newest files first when a folder has too many to show, up to 2000 instead of 500.
