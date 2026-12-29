@@ -10,7 +10,7 @@ endif()
 if(NOT DEFINED BBL_INTERNAL_TESTING)
 set(BBL_INTERNAL_TESTING "0")
 endif()
-set(Snapmaker_VERSION "2.4.2")
+set(Snapmaker_VERSION "2.4.3")
 set(MIN_FIRM_VER "1.0.0")
 string(REGEX MATCH "^([0-9]+)\\.([0-9]+)\\.([0-9]+)"
        Snapmaker_VERSION_MATCH ${Snapmaker_VERSION})
@@ -25,7 +25,7 @@ set(SLIC3R_VERSION "01.10.01.50")
 # splash screen, in About, in the installer, and is the release tag suffix
 # (v2.4.2-nokoff.3). Snapmaker_VERSION stays upstream's: it goes into project
 # files and the printer handshake.
-set(NOKOFF_RELEASE "11")
+set(NOKOFF_RELEASE "1")
 set(NOKOFF_VERSION "${Snapmaker_VERSION}-nokoff.${NOKOFF_RELEASE}")
 
 if (NOT DEFINED ORCA_UPDATER_SIG_KEY)

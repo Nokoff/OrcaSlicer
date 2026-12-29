@@ -32,7 +32,7 @@ TEST_CASE("The latest release is read from GitHub's answer", "[ForkRelease]")
     REQUIRE(release);
     CHECK(release->version == "2.4.2-nokoff.12");
     CHECK(release->url == "https://github.com/Nokoff/OrcaSlicer/releases/tag/v2.4.2-nokoff.12");
-    CHECK(release->notes == "New\n\n- Fast: run app.exe");
+    CHECK(release->notes == "## New\r\n\r\n- **Fast:** run `app.exe`\n");
 
     const auto without_notes = ForkRelease::parse_latest(R"({"tag_name":"v2.4.2-nokoff.12","body":null})");
     REQUIRE(without_notes);

@@ -1,5 +1,24 @@
 # Changelog
 
+## 2.4.3-nokoff.1 - 2026-12-30
+
+### Added
+
+- The statistics of all plates show the total filament used, from Snapmaker 2.4.3.
+
+### Improved
+
+- G-code is generated faster and with less memory, from Snapmaker 2.4.3.
+- The update window shows release notes with formatting and images, also in dark mode.
+- Snapmaker Connect is updated to 1.10.7.
+
+### Fixed
+
+- With the prime tower wall gap off, the nozzle travels to the tower before it moves down, so it no longer drags over the print.
+- Prime towers at the edge of the bed no longer retract and load filament outside the tower.
+- Changing the language in Preferences no longer crashes.
+- Opening a second model from a website during a download no longer opens overlapping windows.
+
 ## 2.4.2-nokoff.11 - 2026-12-29
 
 ### Added

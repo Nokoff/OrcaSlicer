@@ -1,7 +1,6 @@
 #include "ForkRelease.hpp"
 
 #include <regex>
-#include <sstream>
 #include <tuple>
 
 #include "nlohmann/json.hpp"
@@ -10,26 +9,6 @@ namespace Slic3r {
 namespace ForkRelease {
 
 static const std::string RELEASE_PAGE = "https://github.com/Nokoff/OrcaSlicer/releases/tag/";
-
-// The update dialog shows plain text, so drop the Markdown marks used in our release notes.
-static std::string plain_text(const std::string &markdown)
-{
-    static const std::regex heading("^#+[ \\t]+");
-    std::istringstream      in(markdown);
-    std::string             out, line;
-    while (std::getline(in, line)) {
-        if (!line.empty() && line.back() == '\r')
-            line.pop_back();
-        line = std::regex_replace(line, heading, "");
-        for (const std::string mark : {"**", "`"})
-            for (size_t pos = line.find(mark); pos != std::string::npos; pos = line.find(mark, pos))
-                line.erase(pos, mark.size());
-        out += line + '\n';
-    }
-    while (!out.empty() && out.back() == '\n')
-        out.pop_back();
-    return out;
-}
 
 std::optional<Version> parse_version(const std::string &text)
 {
@@ -71,7 +50,7 @@ std::optional<Release> parse_latest(const std::string &body)
     release.url      = RELEASE_PAGE + tag_name;
     const auto notes = answer.find("body");
     if (notes != answer.end() && notes->is_string())
-        release.notes = plain_text(notes->get<std::string>());
+        release.notes = notes->get<std::string>();
     return release;
 }
 

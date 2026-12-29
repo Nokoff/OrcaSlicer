@@ -19,7 +19,7 @@ struct Release
 {
     std::string version; // without the leading "v"
     std::string url;     // release page, where the user picks the standard or AVX-512 build
-    std::string notes;   // plain text
+    std::string notes;   // Markdown, rendered by the update dialog
 };
 
 // Strict: anything but major.minor.patch with an optional "v" prefix and "-nokoff.N" suffix is rejected.
