@@ -1,6 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <boost/filesystem.hpp>
+#include <boost/nowide/filesystem.hpp>
 #include <boost/nowide/fstream.hpp>
 
 #include "libslic3r/Exception.hpp"
@@ -12,8 +13,14 @@ namespace {
 
 struct TemporaryDirectory
 {
-    boost::filesystem::path path = boost::filesystem::temp_directory_path() / boost::filesystem::unique_path("orca-zip-%%%%-%%%%");
-    TemporaryDirectory() { boost::filesystem::create_directories(path); }
+    boost::filesystem::path path;
+    TemporaryDirectory()
+    {
+        // The application does this at startup, so that paths are UTF-8 on Windows too.
+        boost::nowide::nowide_filesystem();
+        path = boost::filesystem::temp_directory_path() / boost::filesystem::unique_path("orca-zip-%%%%-%%%%");
+        boost::filesystem::create_directories(path);
+    }
     ~TemporaryDirectory()
     {
         boost::system::error_code ec;
